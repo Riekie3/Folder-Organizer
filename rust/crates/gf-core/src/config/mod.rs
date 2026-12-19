@@ -1,4 +1,13 @@
-//! Configuration structures and file handling (Phase 1 port of `GlassFolders.Core.Config`).
+//! Configuration structures, paths and file handling.
+//!
+//! Port of `GlassFolders.Core.Config` (`AppPaths.cs`, `ConfigurationManager.cs`,
+//! `FoldersConfiguration.cs`).
+
+mod app_paths;
+mod configuration_manager;
+
+pub use app_paths::AppPaths;
+pub use configuration_manager::ConfigurationManager;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

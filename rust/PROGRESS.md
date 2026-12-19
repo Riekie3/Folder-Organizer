@@ -11,7 +11,7 @@ Branch: rust-rebuild · Plan: docs/PLAN-RUST-REBUILD.md
 | R0.4 | done | 46927cf | 0 | This progress log. |
 | R0.5 | done | 34c2671 | 1 | `gf-core::identity` with the names from §5.4 behind the `final-identity` feature (off by default). Default test checks the RustDev names; `--features final-identity` checks the C# names. Dev data folders sit inside the app folders as subfolders (see Deviations). |
 | R1.1 | done | (this commit) | 21 | `gf-core::model`: all seven `Models/*.cs` files. Enums are numbers and keep unknown integers as `Unknown(n)` like C# accepts; structs default like C# and keep unknown properties in `extra`. Fixtures `folders_v2`, `settings_v2`, `folders_v1`, `settings_v1` + 7 fixture tests (round trips, defaults, unknown fields, numeric enums). `PopupMetrics::CELL_HEIGHT` and `FrostSettings::DEFAULT_BLUR_RADIUS` live in their planned modules early because `GlassAppearanceTests` refers to them; those modules are filled in R1.5 / R1.6. |
-| R1.2 | todo |  | 0 |  |
+| R1.2 | done | (this commit) | 58 | `gf-core::storage` (`FileReplacer` trait + `StdFileReplacer`, atomic temp/flush/swap keeping `.bak`, fallback read with BOM detection) and `gf-core::config` (`AppPaths`, `ConfigurationManager`, `FoldersConfiguration`): v1→v2 folder/settings migrations, default four folders, corrupt-file fallback. `--data-dir` maps to `AppPaths::with_data_dir` (base `<dir>`, local `<dir>\local`); the CLI flag is wired in R2.1. `gf-win` gets the `ReplaceFileW` `FileReplacer` when the `windows` crate enters in R2.1; the app constructs `ConfigurationManager::with_replacer` then. |
 | R1.3 | todo |  | 0 |  |
 | R1.4 | todo |  | 0 |  |
 | R1.5 | todo |  | 0 |  |
@@ -88,8 +88,11 @@ Each C# test class, how many of its tests are ported, and where they live. Theor
 | `GlassAppearanceTests` | 7 of 7 tests (16 xUnit cases) | `gf-core::model::glass_appearance::tests` | Five facts and two theories (5 + 3 cases). |
 | `LogLevelSettingTests` | 3 of 3 tests (11 xUnit cases) | `gf-core::model::glass_appearance::tests` | Same C# file as `GlassAppearanceTests`; two theories (7 + 3 cases) and one fact. |
 | `AnimationSettingsTests` | 3 of 3 tests | `gf-core::model::animation_settings::tests` | |
+| `ConfigurationManagerTests` | 16 of 16 tests | `gf-core::config::configuration_manager::tests` | |
+| `AppPathsTests` | 3 of 3 tests | `gf-core::config::app_paths::tests` | |
+| `StorageTests` | 5 of 10 ported so far | `gf-core::storage::tests` | The five `AtomicFile` tests are ported. The five `TileLayoutStore` tests (`Layout_round_trips`, `Corrupt_layout_recovers_from_backup`, `Corrupt_layout_without_valid_backup_returns_empty_layout`, `Layout_with_zero_schema_version_is_rejected_and_falls_back`, `Missing_layout_gives_empty`) need `TileLayout` and move to R1.4. |
 
-New tests that are not ports: 7 fixture tests in `crates/gf-core/tests/model_fixtures.rs` (R1.1 acceptance).
+New tests that are not ports: 7 fixture tests in `model_fixtures.rs` (R1.1); 10 tests in R1.2 (4 storage extras, 3 AppPaths extras, `load_folders_maps_every_v1_preset_and_keeps_unknown_colours`, `data_dir_override_keeps_all_data_under_the_override_dir`) + 4 fixture migration tests in `config_fixtures.rs`.
 
 ## Deviations from the plan
 - **R0.5 — development data folders are subfolders of the app folders.** At the owner's request (2026-12-20), the development build uses `%APPDATA%\GlassFolders\RustDev` and `%LOCALAPPDATA%\GlassFolders\RustDev` instead of the sibling folders `%APPDATA%\GlassFolders-RustDev` and `%LOCALAPPDATA%\GlassFolders-RustDev` in §5.4. The subfolders are still separate from the owner's real files in the parent folders.
@@ -101,7 +104,8 @@ New tests that are not ports: 7 fixture tests in `crates/gf-core/tests/model_fix
 (none yet)
 
 ## Answers to questions the plan asked
-(none yet)
+- **R1.2 — §5.2: which of `FolderDef.x/y` and `poc-layout-{hostKind}.json` is authoritative for desktop positions?** The **layout file is authoritative**. In `PocController.CreateAllTiles` (`src/GlassFolders.App/Poc/PocController.cs` ~544-553), each visible folder is first looked up with `_layout.Find(f.Id)`; if found, the tile is created at the layout's X/Y. `folders.json` X/Y is used only when the layout has no entry for that folder **and** `HasRestoredPosition(f)` is true (~556-560): `!(x == 0 && y == 0) && !(x == 100 && y == 100)`, because `(0,0)` and `(100,100)` were the old defaults for a folder not yet placed. That fallback covers a backup that restored `folders.json` without the layout file; everything else is placed in a free desktop cell. On every move, `SavePosition` (~507-512) writes both: `_layout.Set` + `_store.Save(_layout)` and `_folderManager.SetFolderPosition(id, x, y)`, which updates `folders.json` and saves it. Rust must keep writing both and port `HasRestoredPosition` with the controller.
+- **R1.2 — `--data-dir <dir>` layout (dev-only flag).** `AppPaths::with_data_dir(dir)` sets the base data dir to `<dir>` and the local data dir to `<dir>\local`, so `folders.json`, `settings.json`, layout, icons and backups sit in `<dir>` and logs, `IconCache` and `Updates` sit in `<dir>\local`. The CLI flag itself is parsed in `gf-app` (R2.1).
 
 ## Ideas for later
 (none)

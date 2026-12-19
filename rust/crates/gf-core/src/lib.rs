@@ -7,3 +7,4 @@ pub mod glass;
 pub mod identity;
 pub mod model;
 pub mod popup;
+pub mod storage;
