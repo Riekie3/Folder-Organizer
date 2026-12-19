@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Some items showed a blank or lesser icon after updating to 1.3.0: those whose Desktop shortcut had been deleted or moved since they were added. Version 1.3.0 had renamed the saved icons, so they were read from Windows again. The earlier saved icons are found again, and a test now holds the naming steady.
+
 ## [1.3.0] - 2026-11-17
 
 ### Added

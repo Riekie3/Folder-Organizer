@@ -1,8 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Interop;
@@ -28,9 +26,6 @@ public sealed record AppIcon(BitmapSource Image, bool IsLowResolution);
 public sealed partial class IconCacheService
 {
     private const int SourceSize = 256;
-    private const string FilePrefix = "v2-";
-    private const string LowResolutionSuffix = "-low";
-
     private static readonly ConcurrentDictionary<string, AppIcon> MemoryCache = new();
     private readonly string _diskCacheDir;
 
@@ -53,7 +48,7 @@ public sealed partial class IconCacheService
     /// <summary>Returns the icon if it is in memory or on disk. Never calls into the shell, so it's quick enough for the UI thread.</summary>
     public AppIcon? TryGetCached(FolderItem item, int pixelSize)
     {
-        string key = GetCacheKey(item);
+        string key = IconCacheFiles.Key(item);
         string memoryKey = $"{key}@{pixelSize}";
         if (MemoryCache.TryGetValue(memoryKey, out var cached)) return cached;
 
@@ -65,6 +60,8 @@ public sealed partial class IconCacheService
             MemoryCache[memoryKey] = custom;
             return custom;
         }
+
+        IconCacheFiles.AdoptVersion130Icon(item, _diskCacheDir);
 
         foreach (bool lowResolution in new[] { false, true })
         {
@@ -123,7 +120,7 @@ public sealed partial class IconCacheService
         else source = ExtractFromFileIcon(item);
         if (source is null) return null;
 
-        string key = GetCacheKey(item);
+        string key = IconCacheFiles.Key(item);
         string path = DiskPath(key, lowResolution);
         SaveToDisk(source, path);
 
@@ -198,24 +195,16 @@ public sealed partial class IconCacheService
     }
 
     private string DiskPath(string key, bool lowResolution) =>
-        Path.Combine(_diskCacheDir, FilePrefix + key + (lowResolution ? LowResolutionSuffix : "") + ".png");
+        IconCacheFiles.PathFor(_diskCacheDir, key, lowResolution);
 
     // Earlier versions cached 32 px icons under plain names.
     private void DeleteOldCacheFiles()
     {
         foreach (string file in Directory.EnumerateFiles(_diskCacheDir, "*.png"))
         {
-            if (!Path.GetFileName(file).StartsWith(FilePrefix, StringComparison.Ordinal))
+            if (!Path.GetFileName(file).StartsWith(IconCacheFiles.Prefix, StringComparison.Ordinal))
                 File.Delete(file);
         }
-    }
-
-    private static string GetCacheKey(FolderItem item)
-    {
-        // The custom picture's own file name is part of the key (it is new every time the picture changes),
-        // so choosing or resetting an icon refreshes only that item.
-        string source = $"{item.Type}:{item.TargetPath}:{item.ShortcutPath}:{item.Aumid}:{item.IconLocation}:{item.IconIndex}:{item.CustomIconPath}";
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source)))[..16];
     }
 
     /// <summary>
