@@ -8,8 +8,8 @@ Branch: rust-rebuild · Plan: docs/PLAN-RUST-REBUILD.md
 | R0.1 | done | 4c6f052 | 0 | Four-crate workspace under `rust/`, release profile from §4.3, `rust/.gitignore`, `rust/README.md`. Crate dependencies are added as phases first use them (Cargo 1.100 warns on unused manifest dependencies). |
 | R0.2 | done | 784f2bd | 0 | `rust/rust-toolchain.toml` pins `stable-x86_64-pc-windows-msvc` (rustc 1.100.1 on this PC) with `rustfmt` and `clippy`. |
 | R0.3 | done | f149c79 | 0 | `.github/workflows/rust.yml`: fmt, clippy, test, release build, upload `GlassFolders.exe`; `contents: read`, no release/tag steps. Run 50517205349 passed; artifact `GlassFolders-rust-windows-x64`. |
-| R0.4 | done | (this commit) | 0 | This progress log. |
-| R0.5 | todo |  | 0 |  |
+| R0.4 | done | 46927cf | 0 | This progress log. |
+| R0.5 | done | (this commit) | 1 | `gf-core::identity` with the names from §5.4 behind the `final-identity` feature (off by default). Default test checks the RustDev names; `--features final-identity` checks the C# names. Dev data folders sit inside the app folders as subfolders (see Deviations). |
 | R1.1 | todo |  | 0 |  |
 | R1.2 | todo |  | 0 |  |
 | R1.3 | todo |  | 0 |  |
@@ -81,7 +81,7 @@ Branch: rust-rebuild · Plan: docs/PLAN-RUST-REBUILD.md
 Status values: todo · in-progress · done · needs-owner-check · blocked · waiting-for-owner
 
 ## Deviations from the plan
-(none yet)
+- **R0.5 — development data folders are subfolders of the app folders.** At the owner's request (2026-12-20), the development build uses `%APPDATA%\GlassFolders\RustDev` and `%LOCALAPPDATA%\GlassFolders\RustDev` instead of the sibling folders `%APPDATA%\GlassFolders-RustDev` and `%LOCALAPPDATA%\GlassFolders-RustDev` in §5.4. The subfolders are still separate from the owner's real files in the parent folders.
 
 ## Blocked
 (none)
