@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-20
+
 ### Added
 - **Updates from inside the app.** GlassFolders looks at GitHub for a newer release a minute after starting and then once a day, and asks before doing anything. **Update now** downloads the installer, checks it against the release's `SHA256SUMS.txt`, installs it and opens GlassFolders again. **Settings > About > Check for updates** checks at once, and the daily check can be turned off under **General**. A portable copy is sent to the release page instead. 1.3.0 and earlier have no updater, so the first version with it has to be installed by hand.
 
