@@ -1,0 +1,9 @@
+[package]
+name = "gf-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "GlassFolders"
+path = "src/main.rs"
