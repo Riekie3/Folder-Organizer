@@ -56,6 +56,18 @@ Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 
 ---
 
+## Planned: Rust Rebuild
+
+A native Rust version is **planned, not started**. The full plan is in [docs/PLAN-RUST-REBUILD.md](docs/PLAN-RUST-REBUILD.md).
+
+- **Why:** lower memory use (target under 40 MB private memory, against about 142 MB today), faster start, and one small `GlassFolders.exe` with no .NET runtime to install.
+- **How:** direct Windows APIs with Direct2D drawing. The frosted glass is ported from the current code line by line, so the look stays the same.
+- **Your data carries over:** the Rust version reads and writes the same folders, settings, layout, icon cache and backup files.
+- **Where:** the work happens in a `rust/` folder on the `rust-rebuild` branch. Until the Rust version has been reviewed and approved, the C# app on `main` stays the released product, and the Rust builds use their own names and data folders so they cannot touch an installed copy.
+- **Progress:** tracked in `rust/PROGRESS.md` on that branch, with two review stops: after a small working version (one folder and its popup), and when everything is built.
+
+---
+
 ## Building from Source
 
 Requires Windows 11 and the **.NET 10 SDK**.
@@ -72,7 +84,7 @@ dotnet build GlassFolders.sln --configuration Release -warnaserror
 dotnet test GlassFolders.sln --configuration Release
 
 # Launch GlassFolders
-.\src\GlassFolders.App\bin\Release\net10.0-windows\GlassFolders.exe
+.\src\GlassFolders.App\bin\Release\r\net10.0-windows\GlassFolders.exe
 ```
 
 ---
@@ -84,6 +96,7 @@ dotnet test GlassFolders.sln --configuration Release
 - [Backup & Restore Guide](docs/BACKUP-RESTORE.md) — Portable ZIP schema, zip safety, and path relinking.
 - [Performance & Stability Report](docs/PERFORMANCE.md) — Benchmarks, working set metrics, and idle CPU analysis.
 - [Plan: change an item's icon](docs/PLAN-ITEM-ICONS.md) — How custom item icons were planned and built, the recommended size, and what is left.
+- [Plan: rebuild in Rust](docs/PLAN-RUST-REBUILD.md) — Step-by-step plan for a native Rust version, the data it must stay compatible with, and the review stops.
 - [Known Issues & Quirks](docs/KNOWN-ISSUES.md) — Windows 11 25H2 desktop behavior and workarounds.
 - [Changelog](CHANGELOG.md) — Complete milestone release history.
 - [Development Log](DEVLOG.md) — Phase-by-phase implementation journal.
