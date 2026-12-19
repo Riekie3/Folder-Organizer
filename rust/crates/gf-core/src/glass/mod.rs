@@ -1,11 +1,15 @@
 //! Frosted-glass maths (port of `GlassFolders.Core.Glass`).
 //!
-//! R1.1 only needs the blur radius default referenced by `GlassAppearanceTests`;
-//! the rest of the module arrives in R1.6.
+//! `FrostFilter.cs` (settings, frosted image, filter), `GlassTint.cs`
+//! (`TintColor`, `BackdropLight`, `GlassTint`, `BackdropAnalyzer`),
+//! `LabelContrast.cs` and `WallpaperMapping.cs`.
 
-pub struct FrostSettings;
+mod frost_filter;
+mod glass_tint;
+mod label_contrast;
+mod wallpaper;
 
-impl FrostSettings {
-    /// The blur radius the reference look was tuned with.
-    pub const DEFAULT_BLUR_RADIUS: i32 = 3;
-}
+pub use frost_filter::{FrostFilter, FrostSettings, FrostedImage};
+pub use glass_tint::{BackdropAnalyzer, BackdropLight, GlassTint, TintColor};
+pub use label_contrast::{LabelContrast, LabelInk, LabelStyle};
+pub use wallpaper::{ImageRegion, WallpaperFit, WallpaperMapping};
