@@ -13,3 +13,4 @@ pub mod layout;
 pub mod model;
 pub mod popup;
 pub mod storage;
+pub mod updates;
