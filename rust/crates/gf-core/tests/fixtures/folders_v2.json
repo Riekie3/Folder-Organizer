@@ -1,0 +1,112 @@
+{
+  "schemaVersion": 2,
+  "folders": [
+    {
+      "id": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      "name": "Sample Work",
+      "colorA": "#64D5FD",
+      "colorB": "#1F9DFB",
+      "glyph": "Briefcase",
+      "size": 2,
+      "style": 1,
+      "customIconPath": "C:\\Example\\Pictures\\sample-work.png",
+      "x": 40,
+      "y": 24,
+      "isVisible": true,
+      "items": [
+        {
+          "id": "11111111111111111111111111111111",
+          "type": 0,
+          "displayName": "Sample Shortcut",
+          "targetPath": "C:\\Example\\Apps\\sample.exe",
+          "shortcutPath": "C:\\Example\\Links\\Sample Shortcut.lnk",
+          "arguments": "--demo",
+          "workingDirectory": "C:\\Example\\Apps",
+          "iconLocation": "C:\\Example\\Apps\\sample.exe",
+          "iconIndex": 2,
+          "aumid": null,
+          "customIconPath": null
+        },
+        {
+          "id": "22222222222222222222222222222222",
+          "type": 1,
+          "displayName": "Sample Executable",
+          "targetPath": "C:\\Example\\Apps\\tool.exe",
+          "shortcutPath": null,
+          "arguments": null,
+          "workingDirectory": null,
+          "iconLocation": null,
+          "iconIndex": 0,
+          "aumid": null,
+          "customIconPath": "C:\\Example\\ItemPictures\\sample-tool.png"
+        },
+        {
+          "id": "33333333333333333333333333333333",
+          "type": 2,
+          "displayName": "Sample Store App",
+          "targetPath": "",
+          "shortcutPath": null,
+          "arguments": null,
+          "workingDirectory": null,
+          "iconLocation": null,
+          "iconIndex": 0,
+          "aumid": "Contoso.SampleApp_1234567890abc!App",
+          "customIconPath": null
+        },
+        {
+          "id": "44444444444444444444444444444444",
+          "type": 3,
+          "displayName": "Sample File",
+          "targetPath": "C:\\Example\\Documents\\sample-report.txt",
+          "shortcutPath": null,
+          "arguments": null,
+          "workingDirectory": null,
+          "iconLocation": null,
+          "iconIndex": 0,
+          "aumid": null,
+          "customIconPath": null
+        },
+        {
+          "id": "55555555555555555555555555555555",
+          "type": 4,
+          "displayName": "Sample Folder",
+          "targetPath": "C:\\Example\\Projects",
+          "shortcutPath": null,
+          "arguments": null,
+          "workingDirectory": null,
+          "iconLocation": null,
+          "iconIndex": 0,
+          "aumid": null,
+          "customIconPath": null
+        },
+        {
+          "id": "66666666666666666666666666666666",
+          "type": 5,
+          "displayName": "Sample Site",
+          "targetPath": "https://example.com/",
+          "shortcutPath": null,
+          "arguments": null,
+          "workingDirectory": null,
+          "iconLocation": null,
+          "iconIndex": 0,
+          "aumid": null,
+          "customIconPath": null
+        }
+      ]
+    },
+    {
+      "id": "games",
+      "name": "Sample Games",
+      "colorA": "#A364FC",
+      "colorB": "#771EF0",
+      "glyph": "Gamepad",
+      "size": 0,
+      "style": 0,
+      "customIconPath": null,
+      "x": 0,
+      "y": 0,
+      "isVisible": false,
+      "items": []
+    }
+  ]
+}

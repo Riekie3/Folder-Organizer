@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 2,
+  "popupColumns": 5,
+  "popupRows": 3,
+  "snapToGrid": false,
+  "gridSize": 24,
+  "startWithWindows": false,
+  "startupDelaySeconds": 7,
+  "logLevel": "Debug",
+  "checkMissingTargets": false,
+  "checkForUpdates": false,
+  "showItemCount": true,
+  "theme": 1,
+  "glassTransparency": 65,
+  "glassBlur": 35,
+  "glassBorder": 45,
+  "glassShadow": 55,
+  "cornerRadius": 24,
+  "popupIconSize": 2,
+  "animation": {
+    "globalEnabled": true,
+    "followWindows": false,
+    "speedMultiplier": 1.25,
+    "folderOpenClose": false,
+    "tileHover": true,
+    "itemPress": false,
+    "pageTransition": false,
+    "windowTransition": true,
+    "dragGhost": false,
+    "shimmer": false,
+    "settingsNav": true
+  }
+}

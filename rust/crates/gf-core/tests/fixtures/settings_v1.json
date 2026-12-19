@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "popupColumns": 5,
+  "popupRows": 3,
+  "snapToGrid": true,
+  "gridSize": 20,
+  "startWithWindows": true,
+  "startupDelaySeconds": 0,
+  "logLevel": "Warning",
+  "checkMissingTargets": true
+}

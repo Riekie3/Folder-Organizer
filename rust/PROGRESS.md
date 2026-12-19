@@ -9,8 +9,8 @@ Branch: rust-rebuild · Plan: docs/PLAN-RUST-REBUILD.md
 | R0.2 | done | 784f2bd | 0 | `rust/rust-toolchain.toml` pins `stable-x86_64-pc-windows-msvc` (rustc 1.100.1 on this PC) with `rustfmt` and `clippy`. |
 | R0.3 | done | f149c79 | 0 | `.github/workflows/rust.yml`: fmt, clippy, test, release build, upload `GlassFolders.exe`; `contents: read`, no release/tag steps. Run 50517205349 passed; artifact `GlassFolders-rust-windows-x64`. |
 | R0.4 | done | 46927cf | 0 | This progress log. |
-| R0.5 | done | (this commit) | 1 | `gf-core::identity` with the names from §5.4 behind the `final-identity` feature (off by default). Default test checks the RustDev names; `--features final-identity` checks the C# names. Dev data folders sit inside the app folders as subfolders (see Deviations). |
-| R1.1 | todo |  | 0 |  |
+| R0.5 | done | 34c2671 | 1 | `gf-core::identity` with the names from §5.4 behind the `final-identity` feature (off by default). Default test checks the RustDev names; `--features final-identity` checks the C# names. Dev data folders sit inside the app folders as subfolders (see Deviations). |
+| R1.1 | done | (this commit) | 21 | `gf-core::model`: all seven `Models/*.cs` files. Enums are numbers and keep unknown integers as `Unknown(n)` like C# accepts; structs default like C# and keep unknown properties in `extra`. Fixtures `folders_v2`, `settings_v2`, `folders_v1`, `settings_v1` + 7 fixture tests (round trips, defaults, unknown fields, numeric enums). `PopupMetrics::CELL_HEIGHT` and `FrostSettings::DEFAULT_BLUR_RADIUS` live in their planned modules early because `GlassAppearanceTests` refers to them; those modules are filled in R1.5 / R1.6. |
 | R1.2 | todo |  | 0 |  |
 | R1.3 | todo |  | 0 |  |
 | R1.4 | todo |  | 0 |  |
@@ -79,6 +79,17 @@ Branch: rust-rebuild · Plan: docs/PLAN-RUST-REBUILD.md
 | Gate B | todo |  | 0 |  |
 
 Status values: todo · in-progress · done · needs-owner-check · blocked · waiting-for-owner
+
+## Phase 1 test port
+Each C# test class, how many of its tests are ported, and where they live. Theories become one Rust test that loops over the same inline cases, so the number of Rust `#[test]` functions is smaller than the xUnit case count.
+
+| C# test class | Ported | Rust location | Notes |
+|---------------|--------|---------------|-------|
+| `GlassAppearanceTests` | 7 of 7 tests (16 xUnit cases) | `gf-core::model::glass_appearance::tests` | Five facts and two theories (5 + 3 cases). |
+| `LogLevelSettingTests` | 3 of 3 tests (11 xUnit cases) | `gf-core::model::glass_appearance::tests` | Same C# file as `GlassAppearanceTests`; two theories (7 + 3 cases) and one fact. |
+| `AnimationSettingsTests` | 3 of 3 tests | `gf-core::model::animation_settings::tests` | |
+
+New tests that are not ports: 7 fixture tests in `crates/gf-core/tests/model_fixtures.rs` (R1.1 acceptance).
 
 ## Deviations from the plan
 - **R0.5 — development data folders are subfolders of the app folders.** At the owner's request (2026-12-20), the development build uses `%APPDATA%\GlassFolders\RustDev` and `%LOCALAPPDATA%\GlassFolders\RustDev` instead of the sibling folders `%APPDATA%\GlassFolders-RustDev` and `%LOCALAPPDATA%\GlassFolders-RustDev` in §5.4. The subfolders are still separate from the owner's real files in the parent folders.

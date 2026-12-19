@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "folders": [
+    {
+      "id": "legacy-blue",
+      "name": "Legacy Blue",
+      "colorA": "#7FB2FF",
+      "colorB": "#5B5CF2",
+      "glyph": "Folder",
+      "size": 0,
+      "style": 0,
+      "customIconPath": null,
+      "x": 12,
+      "y": 34,
+      "isVisible": true,
+      "items": []
+    },
+    {
+      "id": "legacy-custom",
+      "name": "Legacy Custom",
+      "colorA": "#112233",
+      "colorB": "#445566",
+      "glyph": "Gear",
+      "size": 1,
+      "style": 0,
+      "customIconPath": null,
+      "x": 0,
+      "y": 0,
+      "isVisible": true,
+      "items": [
+        {
+          "id": "77777777777777777777777777777777",
+          "type": 1,
+          "displayName": "Legacy Tool",
+          "targetPath": "C:\\Example\\Legacy\\tool.exe",
+          "shortcutPath": null,
+          "arguments": null,
+          "workingDirectory": null,
+          "iconLocation": null,
+          "iconIndex": 0,
+          "aumid": null,
+          "customIconPath": null
+        }
+      ]
+    }
+  ]
+}
