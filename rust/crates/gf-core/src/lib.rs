@@ -7,6 +7,7 @@ pub mod folders;
 pub mod glass;
 pub mod icons;
 pub mod identity;
+pub mod layout;
 pub mod model;
 pub mod popup;
 pub mod storage;
