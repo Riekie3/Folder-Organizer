@@ -3,7 +3,9 @@
 //! This crate never depends on Windows APIs or the other workspace crates.
 
 pub mod config;
+pub mod folders;
 pub mod glass;
+pub mod icons;
 pub mod identity;
 pub mod model;
 pub mod popup;
