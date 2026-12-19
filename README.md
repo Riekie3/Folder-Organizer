@@ -84,7 +84,7 @@ dotnet build GlassFolders.sln --configuration Release -warnaserror
 dotnet test GlassFolders.sln --configuration Release
 
 # Launch GlassFolders
-.\src\GlassFolders.App\bin\Release\r\net10.0-windows\GlassFolders.exe
+.\src\GlassFolders.App\bin\Release\net10.0-windows\GlassFolders.exe
 ```
 
 ---
