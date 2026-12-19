@@ -1,11 +1,13 @@
 //! Popup layout maths (port of `GlassFolders.Core.Popup`).
 //!
-//! R1.1 only needs the cell height constant referenced by `GlassAppearanceTests`;
-//! the rest of the module arrives in R1.5.
+//! `PopupLayout.cs` (`PopupGrid`, `PopupMetrics`, `PopupPaging`,
+//! `PopupPlacement`), `PopupNavigation.cs` (`PopupMove`, `PopupNavigation`) and
+//! `PopupDragPaging.cs` (`PopupDragPaging`, `Turn`).
 
-pub struct PopupMetrics;
+mod drag_paging;
+mod layout;
+mod navigation;
 
-impl PopupMetrics {
-    /// Height of one popup grid cell in device-independent pixels.
-    pub const CELL_HEIGHT: f64 = 176.0;
-}
+pub use drag_paging::{PopupDragPaging, Turn};
+pub use layout::{PopupGrid, PopupMetrics, PopupPaging, PopupPlacement};
+pub use navigation::{PopupMove, PopupNavigation};
