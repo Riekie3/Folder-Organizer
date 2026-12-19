@@ -34,6 +34,9 @@ public sealed class AppSettings
     public string LogLevel { get; set; } = "Info";
     public bool CheckMissingTargets { get; set; } = true;
 
+    /// <summary>Looks for a newer release on GitHub once a day. Installing it always asks first.</summary>
+    public bool CheckForUpdates { get; set; } = true;
+
     /// <summary>Shows how many items each desktop folder holds. Off by default, as in the reference.</summary>
     public bool ShowItemCount { get; set; }
 

@@ -111,6 +111,9 @@
                                     <Rectangle Style="{StaticResource Divider}"/>
                                     <CheckBox x:Name="ChkCheckMissing" Content="Show a warning badge on shortcuts whose target is missing"
                                               IsChecked="True" Checked="OnDesktopOptionChanged" Unchecked="OnDesktopOptionChanged"/>
+                                    <Rectangle Style="{StaticResource Divider}"/>
+                                    <CheckBox x:Name="ChkCheckUpdates" Content="Check for new versions once a day (installing always asks first)"
+                                              IsChecked="True" Checked="OnDesktopOptionChanged" Unchecked="OnDesktopOptionChanged"/>
                                 </StackPanel>
                             </Border>
 
@@ -425,6 +428,7 @@
                                     <Image Source="pack://application:,,,/GlassFolders;component/assets/app-icon.png" Width="64" Height="64" HorizontalAlignment="Left" Margin="0,0,0,12"/>
                                     <TextBlock Text="GlassFolders" FontSize="22" FontWeight="Bold" Foreground="{DynamicResource ChromeText}" FontFamily="{StaticResource FontDisplay}"/>
                                     <TextBlock x:Name="TxtAboutVersion" Text="Version" FontSize="13" Foreground="{DynamicResource ChromeLink}" Margin="0,2,0,12"/>
+                                    <Button Content="Check for updates" Style="{StaticResource GlassButton}" HorizontalAlignment="Left" Margin="0,0,0,14" Click="OnBtnCheckUpdatesClicked"/>
                                     <TextBlock Style="{StaticResource BodyText}" Margin="0,0,0,16"
                                                Text="Phone-style app folders on your real Windows 11 desktop, with a Liquid Glass popup."/>
 

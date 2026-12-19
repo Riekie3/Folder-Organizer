@@ -47,6 +47,7 @@ public sealed class PocController : IDisposable
     private readonly ShellWatcher _watcher;
     private readonly ExplorerRecoveryService _recoveryService;
     private readonly TrayService _tray;
+    private readonly UpdateService _updates;
     private readonly MonitorService _monitorService;
     private readonly MonitorDisplacementManager _displacementManager;
     private readonly TileLayoutStore _store;
@@ -102,6 +103,7 @@ public sealed class PocController : IDisposable
         _watcher = new ShellWatcher();
         _recoveryService = new ExplorerRecoveryService(Dispatcher.CurrentDispatcher);
         _tray = new TrayService();
+        _updates = new UpdateService(() => _settings.CheckForUpdates);
         _monitorService = new MonitorService();
         _displacementManager = new MonitorDisplacementManager();
 
@@ -328,6 +330,7 @@ public sealed class PocController : IDisposable
 
         _activeSettingsWindow = new SettingsWindow(_configManager, _folderManager, _recoveryService, _monitorService);
         _activeSettingsWindow.FolderCreated += newFolder => PlaceAndCreateTile(newFolder);
+        _activeSettingsWindow.UpdateCheckRequested += async () => await _updates.CheckAsync(askedFor: true);
         _activeSettingsWindow.SettingsChanged += () =>
         {
             bool countChanged = _settings.ShowItemCount != _configManager.LoadSettings().ShowItemCount;
@@ -1242,6 +1245,7 @@ public sealed class PocController : IDisposable
         _recoveryService.IsShuttingDown = true;
         _recoveryService.Dispose();
 
+        _updates.Dispose();
         _tray.Dispose();
         _monitorService.Dispose();
         _popup?.Close();

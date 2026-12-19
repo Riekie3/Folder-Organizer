@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Updates from inside the app.** GlassFolders looks at GitHub for a newer release a minute after starting and then once a day, and asks before doing anything. **Update now** downloads the installer, checks it against the release's `SHA256SUMS.txt`, installs it and opens GlassFolders again. **Settings > About > Check for updates** checks at once, and the daily check can be turned off under **General**. A portable copy is sent to the release page instead. 1.3.0 and earlier have no updater, so the first version with it has to be installed by hand.
+
 ### Fixed
 - Some items showed a blank or lesser icon after updating to 1.3.0: those whose Desktop shortcut had been deleted or moved since they were added. Version 1.3.0 had renamed the saved icons, so they were read from Windows again. The earlier saved icons are found again, and a test now holds the naming steady.
 

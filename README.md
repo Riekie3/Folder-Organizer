@@ -38,6 +38,7 @@ Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 - **Large Popup:** A 4 × 2 grid with page dots, an expand button, and configurable columns and rows. It is drawn at 70 % of the reference size (about 605 × 375 DIP) and shrinks further on small screens. It grows out of the clicked folder. Transparency, blur and border in Settings change its glass. Arrow keys move focus between icons (Home/End jump to the first and last), and with no icon focused Left/Right and Home/End still turn pages; Enter opens the focused icon.
 - **Drag to Reorder:** Press and drag an icon inside a folder popup to move it. The icon lifts under the pointer, the other icons slide aside to show where it will land, and it settles into the cell on release; the order is saved. Holding the icon at the left or right edge of the grid, or over a page dot, turns the page after a moment so items can move between pages. You can also drag files in from Explorer or the desktop to add them.
 - **Custom Item Icons:** Right-click an item in a folder and choose **Change icon...** to show your own picture instead of the icon Windows gives it, or **Reset icon** to go back. **Recommended: a square PNG, 256 x 256 px, with a transparent background** (128 x 128 px is the smallest that looks good; PNG, ICO, JPG, BMP, GIF and TIFF up to 2 MB are accepted). GlassFolders keeps its own copy, so moving the original does not break the icon, and chosen icons are included in backups. Picking an icon out of an `.exe` or `.dll` is not available yet.
+- **Updates (next release):** GlassFolders checks GitHub once a day for a newer version and, only when you agree, downloads it, verifies its checksum and installs it. This is the one time the app uses the network; you can turn the check off in Settings.
 - **Animation Controls:** Master toggle, Windows reduced-motion (`SPI_GETCLIENTAREAANIMATION`) compliance, speed slider (0.5×–2.0×), and 8 category switches. Folder tiles and the popup both animate.
 - **Ultra-Lightweight & Zero-Polling:** 0.00% idle CPU overhead, no periodic timer wakeups, and automated working set memory trimming (~50–65 MB typical).
 - **System Tray Integration:** Runs quietly in the notification area; no taskbar button.
@@ -67,7 +68,7 @@ cd "Folder-Organizer"
 # Build solution in Release mode
 dotnet build GlassFolders.sln --configuration Release -warnaserror
 
-# Run the test suite (320 tests)
+# Run the test suite (335 tests)
 dotnet test GlassFolders.sln --configuration Release
 
 # Launch GlassFolders

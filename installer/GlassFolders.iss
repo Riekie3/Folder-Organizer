@@ -51,6 +51,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; The in-app updater installs silently with /relaunch=1 and expects the app to come back.
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--tray"; Flags: nowait; Check: RelaunchRequested
 
 [Code]
 const
@@ -64,6 +66,11 @@ function SetEvent(EventHandle: THandle): Boolean;
   external 'SetEvent@kernel32.dll stdcall';
 function CloseHandle(ObjectHandle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+
+function RelaunchRequested(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
+end;
 
 function GlassFoldersRunning(): Boolean;
 begin

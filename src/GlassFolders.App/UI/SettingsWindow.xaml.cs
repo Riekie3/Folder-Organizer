@@ -34,6 +34,7 @@ public partial class SettingsWindow : GlassWindow
 
     public event Action? SettingsChanged;
     public event Action<FolderDef>? FolderCreated;
+    public event Action? UpdateCheckRequested;
 
     public SettingsWindow(
         ConfigurationManager configManager,
@@ -126,6 +127,7 @@ public partial class SettingsWindow : GlassWindow
     {
         ChkStartWithWindows.IsChecked = StartupService.IsStartupEnabled();
         ChkCheckMissing.IsChecked = _settings.CheckMissingTargets;
+        ChkCheckUpdates.IsChecked = _settings.CheckForUpdates;
         ChkSnapToGrid.IsChecked = _settings.SnapToGrid;
         ChkShowItemCount.IsChecked = _settings.ShowItemCount;
 
@@ -383,6 +385,8 @@ public partial class SettingsWindow : GlassWindow
         SaveSettings();
     }
 
+    private void OnBtnCheckUpdatesClicked(object sender, RoutedEventArgs e) => UpdateCheckRequested?.Invoke();
+
     private void OnBtnNewFolderClicked(object sender, RoutedEventArgs e)
     {
         var dialog = new FolderEditorDialog(null, _folderManager.Folders.Count) { Owner = this };
@@ -544,6 +548,7 @@ public partial class SettingsWindow : GlassWindow
 
         _settings.StartWithWindows = ChkStartWithWindows.IsChecked == true;
         _settings.CheckMissingTargets = ChkCheckMissing.IsChecked == true;
+        _settings.CheckForUpdates = ChkCheckUpdates.IsChecked == true;
         _settings.SnapToGrid = ChkSnapToGrid.IsChecked == true;
         _settings.ShowItemCount = ChkShowItemCount.IsChecked == true;
         _settings.GlassTransparency = (int)SliderTransparency.Value;
