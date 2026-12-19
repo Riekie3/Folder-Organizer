@@ -1,9 +1,13 @@
 //! Icon handling (port of `Core/Icons`).
 //!
-//! R1.3 brings `ItemIconFiles::delete_copy`, which `FolderManager` calls when
-//! removing items or folders. The rest of the module (`ItemIconFiles::store`,
-//! `IconAnalysis`, `IconCacheFiles`) is filled in R1.7.
+//! `IconAnalysis` measures what a shell icon really contains, `IconCacheFiles`
+//! names the saved icon copies so they stay stable across releases, and
+//! `ItemIconFiles` stores the app's own copies of chosen item pictures.
 
+mod icon_analysis;
+mod icon_cache_files;
 mod item_icon_files;
 
-pub use item_icon_files::ItemIconFiles;
+pub use icon_analysis::IconAnalysis;
+pub use icon_cache_files::IconCacheFiles;
+pub use item_icon_files::{ItemIconFiles, ItemIconStoreError};
