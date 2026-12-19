@@ -1,0 +1,41 @@
+name: Rust Rebuild
+
+on:
+  push:
+    branches: [ rust-rebuild ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Build & Test Rust Rebuild
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: rust
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Check Formatting
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Execute Tests
+        run: cargo test --workspace
+
+      - name: Build Release Executable
+        run: cargo build --release -p gf-app
+
+      - name: Upload Executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: GlassFolders-rust-windows-x64
+          path: rust/target/release/GlassFolders.exe
+          if-no-files-found: error
