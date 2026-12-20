@@ -26,6 +26,18 @@ pub struct DecodedImage {
     pub height: u32,
 }
 
+/// Decoded image in top-down 32-bit straight BGRA format along with its
+/// pre-scaled original dimensions (used by `WallpaperService` to map monitor
+/// coordinates before scaling to the 640 px decode buffer).
+#[derive(Clone, Debug)]
+pub struct DecodedSizedImage {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
+}
+
 fn create_factory() -> Result<IWICImagingFactory> {
     // SAFETY: creates the standard in-process WIC imaging factory; caller holds COM.
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
@@ -104,6 +116,76 @@ pub fn decode_image_pbgra(path: &Path, target_width: Option<u32>) -> Result<Deco
         pixels,
         width: out_w,
         height: out_h,
+    })
+}
+
+/// Decodes an image file into top-down 32-bit straight BGRA (`32bppBGRA`),
+/// downscaling uniformly only when `original_width > max_width` (matching
+/// `WallpaperService.Load`'s `DecodePixelWidth = Math.Min(originalWidth, 640)`).
+pub fn decode_image_bgra_max_width(path: &Path, max_width: u32) -> Result<DecodedSizedImage> {
+    let factory = create_factory()?;
+    let wide = wide_null(path);
+    // SAFETY: `wide` is null-terminated; loads metadata immediately so the file closes cleanly.
+    let decoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+    }?;
+    // SAFETY: frame 0 always exists on valid decoded images.
+    let frame = unsafe { decoder.GetFrame(0) }?;
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    // SAFETY: out pointers live on this stack.
+    unsafe { frame.GetSize(&mut src_w, &mut src_h) }?;
+    if src_w == 0 || src_h == 0 {
+        return Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ));
+    }
+
+    let mut out_w = src_w;
+    let mut out_h = src_h;
+    let source: IWICBitmapSource = if max_width > 0 && src_w > max_width {
+        out_w = max_width;
+        out_h = ((f64::from(src_h) * f64::from(max_width) / f64::from(src_w))
+            .round()
+            .max(1.0)) as u32;
+        // SAFETY: creates a WIC scaler backed by `frame`.
+        let scaler = unsafe { factory.CreateBitmapScaler() }?;
+        // SAFETY: configures Fant resampling to `(out_w, out_h)`.
+        unsafe { scaler.Initialize(&frame, out_w, out_h, WICBitmapInterpolationModeFant) }?;
+        scaler.cast()?
+    } else {
+        frame.cast()?
+    };
+
+    // SAFETY: converts any WIC pixel format to 32-bit straight BGRA.
+    let converter = unsafe { factory.CreateFormatConverter() }?;
+    // SAFETY: `source` stays alive while `converter` reads from it.
+    unsafe {
+        converter.Initialize(
+            &source,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+    }
+
+    let stride = out_w.checked_mul(4).unwrap_or(0);
+    let mut pixels = vec![0u8; (stride as usize).saturating_mul(out_h as usize)];
+    // SAFETY: `pixels` holds `stride * out_h` writable bytes.
+    unsafe { converter.CopyPixels(ptr::null(), stride, &mut pixels) }?;
+    Ok(DecodedSizedImage {
+        pixels,
+        width: out_w,
+        height: out_h,
+        original_width: src_w,
+        original_height: src_h,
     })
 }
 

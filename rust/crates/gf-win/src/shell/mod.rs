@@ -4,3 +4,4 @@
 pub mod icon_grid;
 pub mod image;
 pub mod launch;
+pub mod wallpaper;

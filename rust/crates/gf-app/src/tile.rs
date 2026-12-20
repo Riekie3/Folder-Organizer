@@ -5,13 +5,15 @@
 //! Wallpaper frosted plate, hover/open states, dragging, count badge, custom
 //! pictures and Glass style arrive in Phase 4 (R4.5–R4.7).
 
-use gf_core::glass::{LabelContrast, LabelInk};
+use gf_core::glass::LabelContrast;
 use gf_core::layout::FolderTileMetrics;
 use gf_core::model::{FolderDef, FolderPalette};
 use gf_ui::geometry::{PathData, folder_glyphs};
 use gf_ui::graphics::{Brush, Canvas, Color, GradientStop, Rect, Transform2D};
 use gf_ui::text::OutlinedTextStyle;
 use gf_ui::window::{MouseButton, WindowContext, WindowHandler};
+
+use crate::wallpaper::{TileBackdrop, TilePlateBackdrop};
 
 /// Design-space dimensions of `FolderIconView` (`64 x 54`).
 pub const ICON_DESIGN_WIDTH: f32 = 64.0;
@@ -138,23 +140,29 @@ impl FolderIconView {
 /// Precomputed layout rectangles for a folder tile in window DIPs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TileLayoutRects {
+    pub plate_rect: Rect,
     pub box_rect: Rect,
     pub icon_rect: Rect,
     pub label_rect: Rect,
 }
 
 impl TileLayoutRects {
-    /// Computes the centred `Box`, `Art` and `Label` rectangles inside a
-    /// `metrics.window_width() x metrics.window_height()` window, matching
+    /// Computes the centred `Plate`, `Box`, `Art` and `Label` rectangles inside
+    /// a `metrics.window_width() x metrics.window_height()` window, matching
     /// `Poc/FolderTile.xaml` and `FolderTile.Apply`.
     pub fn from_metrics(metrics: &FolderTileMetrics) -> Self {
         let win_w = metrics.window_width() as f32;
         let win_h = metrics.window_height() as f32;
+        let plate_w = metrics.plate_width as f32;
+        let plate_h = metrics.plate_height as f32;
         let box_w = metrics.box_width as f32;
         let box_h = metrics.box_height as f32;
         let icon_w = metrics.icon_width as f32;
         let icon_h = metrics.icon_height as f32;
         let label_h = metrics.label_line_height as f32;
+
+        let plate_left = (win_w - plate_w) / 2.0;
+        let plate_top = (win_h - plate_h) / 2.0;
 
         let box_left = (win_w - box_w) / 2.0;
         let box_top = (win_h - box_h) / 2.0;
@@ -164,6 +172,7 @@ impl TileLayoutRects {
         let label_top = icon_top + icon_h + FolderTileMetrics::ICON_LABEL_GAP as f32;
 
         Self {
+            plate_rect: Rect::from_xywh(plate_left, plate_top, plate_w, plate_h),
             box_rect: Rect::from_xywh(box_left, box_top, box_w, box_h),
             icon_rect: Rect::from_xywh(icon_left, icon_top, icon_w, icon_h),
             label_rect: Rect::from_xywh(box_left, label_top, box_w, label_h),
@@ -174,11 +183,14 @@ impl TileLayoutRects {
 /// Desktop folder tile handler (`Poc/FolderTile.xaml(.cs)`).
 ///
 /// Draws the `#01000000` mouse-target box, the vector folder art, and the
-/// outlined label below it with the white-text shadow from `LabelContrast`.
+/// outlined label below it with wallpaper-aware contrast from `LabelContrast`.
 pub struct FolderTile {
     name: String,
     metrics: FolderTileMetrics,
     icon: FolderIconView,
+    #[allow(dead_code)] // Painted behind the cyan glass veil in R4.6.
+    plate_backdrop: Option<TilePlateBackdrop>,
+    luminance: f64,
     label_style: OutlinedTextStyle,
     pressed: bool,
     on_click: Option<Box<dyn FnMut()>>,
@@ -186,25 +198,47 @@ pub struct FolderTile {
 
 impl FolderTile {
     /// Creates a tile for `folder` using `metrics` and bare-wallpaper label
-    /// contrast (luminance 0.0 until wallpaper sampling lands in Phase 4).
+    /// contrast (updated once [`FolderTile::set_backdrop`] supplies the
+    /// sampled wallpaper).
     pub fn new(folder: &FolderDef, metrics: FolderTileMetrics) -> Self {
-        let contrast = LabelContrast::on_wallpaper(0.0);
-        let label_style = match contrast.ink {
-            LabelInk::Light => OutlinedTextStyle::desktop_light(
-                metrics.label_font_size as f32,
-                contrast.shadow_opacity,
-                contrast.shadow_blur,
-            ),
-            LabelInk::Dark => OutlinedTextStyle::desktop_dark(metrics.label_font_size as f32),
-        };
-        Self {
+        let mut tile = Self {
             name: folder.name.clone(),
             metrics,
             icon: FolderIconView::from_folder(folder),
-            label_style,
+            plate_backdrop: None,
+            luminance: 0.0,
+            label_style: OutlinedTextStyle::from_label_style(
+                metrics.label_font_size as f32,
+                LabelContrast::on_wallpaper(0.0),
+            ),
             pressed: false,
             on_click: None,
-        }
+        };
+        tile.update_label();
+        tile
+    }
+
+    /// Applies the wallpaper backdrop and label luminance measured by
+    /// `WallpaperService::measure`.
+    pub fn set_backdrop(&mut self, backdrop: TileBackdrop) {
+        self.plate_backdrop = backdrop.plate;
+        self.luminance = if backdrop.label_luminance.is_finite() {
+            backdrop.label_luminance.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.update_label();
+    }
+
+    /// Returns the tile's layout metrics in DIPs.
+    pub fn metrics(&self) -> FolderTileMetrics {
+        self.metrics
+    }
+
+    fn update_label(&mut self) {
+        let style = LabelContrast::on_wallpaper(self.luminance);
+        self.label_style =
+            OutlinedTextStyle::from_label_style(self.metrics.label_font_size as f32, style);
     }
 
     /// Registers a callback fired when the user clicks this tile with the left

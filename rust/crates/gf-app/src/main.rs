@@ -23,6 +23,7 @@ mod popup;
 mod recovery;
 mod samples;
 mod tile;
+mod wallpaper;
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -42,7 +43,7 @@ use gf_win::clock::LocalTimeClock;
 use gf_win::com::ComApartment;
 use gf_win::desktop::primary_work_area;
 use gf_win::message_window::{
-    ConsoleCloseHandler, MessageWindow, post_message, run_message_loop_with,
+    ConsoleCloseHandler, MessageWindow, kill_timer, post_message, run_message_loop_with, set_timer,
 };
 use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
@@ -54,6 +55,7 @@ use monitors::{
 use popup::FolderPopup;
 use recovery::{ExplorerRecoveryDriver, RECOVERY_TIMER_ID, verify_all_surfaces};
 use tile::{FALLBACK_CELL_HEIGHT_DIP, FALLBACK_CELL_WIDTH_DIP, FolderTile};
+use wallpaper::{BACKDROP_REFRESH_DELAY_MS, BACKDROP_REFRESH_TIMER_ID, WallpaperService};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{WM_APP, WM_TIMER};
 
@@ -249,6 +251,7 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
 
     let mut monitor_service = MonitorService::new(Some(dispatch_hwnd), Arc::clone(&log));
     let mut displacement = MonitorDisplacementManager::new();
+    let mut wallpaper_service = WallpaperService::new(Arc::clone(&log));
     let mut host = ProgmanOwnedHost::new();
     let mut tile_surfaces = create_prototype_tiles(
         &mut host,
@@ -257,6 +260,11 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
         &mut displacement,
         dispatch_hwnd,
         &log,
+    );
+    refresh_all_tile_backdrops(
+        &mut wallpaper_service,
+        &tile_surfaces,
+        monitor_service.primary_monitor().dpi_scale,
     );
     if let (Some(watcher), Some(desktop)) = (shell_watcher.as_mut(), host.desktop()) {
         watcher.watch(desktop.progman);
@@ -376,10 +384,12 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
         }
         WM_APP_DISPLAY_CHANGED => {
             monitor_service.notify_display_changed();
+            schedule_backdrop_refresh(dispatch_hwnd);
             recovery.verify_or_recover(|| verify_all_surfaces(&host, &tile_surfaces));
         }
         WM_APP_SETTING_CHANGED => {
             monitor_service.notify_display_changed();
+            schedule_backdrop_refresh(dispatch_hwnd);
         }
         WM_TIMER if wparam.0 == RECOVERY_TIMER_ID => {
             recovery.on_timer_desktop(&mut host, &tile_surfaces, shell_watcher.as_mut(), &log);
@@ -404,10 +414,20 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
                 &host,
                 &tile_surfaces,
             );
+            schedule_backdrop_refresh(dispatch_hwnd);
+        }
+        WM_TIMER if wparam.0 == BACKDROP_REFRESH_TIMER_ID => {
+            kill_timer(dispatch_hwnd, BACKDROP_REFRESH_TIMER_ID);
+            refresh_all_tile_backdrops(
+                &mut wallpaper_service,
+                &tile_surfaces,
+                monitor_service.primary_monitor().dpi_scale,
+            );
         }
         _ => {}
     });
 
+    kill_timer(dispatch_hwnd, BACKDROP_REFRESH_TIMER_ID);
     monitor_service.dispose();
     recovery.dispose();
     drop(shell_watcher);
@@ -503,6 +523,64 @@ fn create_prototype_tiles(
         }
     }
     surfaces
+}
+
+fn schedule_backdrop_refresh(hwnd: HWND) {
+    kill_timer(hwnd, BACKDROP_REFRESH_TIMER_ID);
+    set_timer(hwnd, BACKDROP_REFRESH_TIMER_ID, BACKDROP_REFRESH_DELAY_MS);
+}
+
+fn refresh_tile_backdrop(
+    wallpaper_service: &mut WallpaperService,
+    surface: &DesktopSurface,
+    fallback_scale: f64,
+) {
+    if !surface.is_alive() {
+        return;
+    }
+    let Some(window) = surface.window() else {
+        return;
+    };
+    let Some(metrics) = window.with_handler::<FolderTile, _>(|tile| tile.metrics()) else {
+        return;
+    };
+    let dpi = window.dpi();
+    let scale = if dpi > 0 {
+        f64::from(dpi) / 96.0
+    } else {
+        fallback_scale.max(0.5)
+    };
+    let rect = surface.screen_rect();
+    let ww = (metrics.window_width() * scale).round_ties_even() as i32;
+    let wh = (metrics.window_height() * scale).round_ties_even() as i32;
+    let pw = (metrics.plate_width * scale).round_ties_even() as i32;
+    let ph = (metrics.plate_height * scale).round_ties_even() as i32;
+    let plate = RectInt::new(rect.left + (ww - pw) / 2, rect.top + (wh - ph) / 2, pw, ph);
+    let bw = (metrics.box_width * scale).round_ties_even() as i32;
+    let bh = (metrics.box_height * scale).round_ties_even() as i32;
+    let box_rect = RectInt::new(rect.left + (ww - bw) / 2, rect.top + (wh - bh) / 2, bw, bh);
+    let line = (metrics.label_line_height * scale).round_ties_even() as i32;
+    let bottom_pad = (FolderTileMetrics::BOX_BOTTOM_PADDING * scale).round_ties_even() as i32;
+    let label = RectInt::new(
+        box_rect.left,
+        box_rect.bottom() - bottom_pad - line,
+        box_rect.width,
+        line,
+    );
+
+    let backdrop = wallpaper_service.measure(plate, label);
+    let _ = window.with_handler::<FolderTile, _>(|tile| tile.set_backdrop(backdrop));
+    window.invalidate();
+}
+
+fn refresh_all_tile_backdrops(
+    wallpaper_service: &mut WallpaperService,
+    surfaces: &[DesktopSurface],
+    fallback_scale: f64,
+) {
+    for surface in surfaces {
+        refresh_tile_backdrop(wallpaper_service, surface, fallback_scale);
+    }
 }
 
 fn read_desktop_grid(
