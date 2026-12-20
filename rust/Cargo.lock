@@ -217,6 +217,8 @@ dependencies = [
 name = "gf-ui"
 version = "0.1.0"
 dependencies = [
+ "gf-core",
+ "gf-win",
  "windows",
  "windows-core",
 ]

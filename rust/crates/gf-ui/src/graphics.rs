@@ -5,7 +5,8 @@
 //! result can be handed straight to `UpdateLayeredWindow` with `ULW_ALPHA`.
 
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
+use std::mem::{ManuallyDrop, size_of};
+use std::ptr;
 
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -25,7 +26,10 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, RGBQUAD, SelectObject,
+};
 use windows::core::{Interface, Result};
 
 use crate::geometry::PathData;
@@ -752,6 +756,137 @@ pub(crate) fn begin_draw(target: &ID2D1DCRenderTarget, dpi: u32) -> Result<()> {
 pub(crate) fn end_draw(target: &ID2D1DCRenderTarget) -> Result<()> {
     // SAFETY: closes the batch opened by `begin_draw`.
     unsafe { target.EndDraw(None, None) }
+}
+
+/// An off-screen 32-bit premultiplied BGRA DIB + Direct2D render target for
+/// headless rendering (such as `--render-samples` and synthetic icons).
+pub struct OffscreenSurface {
+    width: u32,
+    height: u32,
+    memory_dc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+    bits: *mut u8,
+    factory: Option<ID2D1Factory>,
+    dwrite: Option<IDWriteFactory>,
+    target: Option<ID2D1DCRenderTarget>,
+}
+
+impl OffscreenSurface {
+    /// Creates an off-screen surface of `width x height` physical pixels.
+    pub fn new(width: u32, height: u32) -> Result<Self> {
+        let width = width.max(1);
+        let height = height.max(1);
+        // SAFETY: NULL creates a memory DC compatible with the screen.
+        let memory_dc = unsafe { CreateCompatibleDC(None) };
+        if memory_dc.is_invalid() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [RGBQUAD::default()],
+        };
+        let mut bits: *mut c_void = ptr::null_mut();
+        // SAFETY: `info` is initialized and `bits` is a valid out pointer.
+        let bitmap =
+            match unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) } {
+                Ok(bitmap) if !bits.is_null() => bitmap,
+                Ok(bitmap) => {
+                    // SAFETY: `bitmap` was just created and not selected.
+                    let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+                    // SAFETY: `memory_dc` was created above.
+                    let _ = unsafe { DeleteDC(memory_dc) };
+                    return Err(windows::core::Error::from_thread());
+                }
+                Err(error) => {
+                    // SAFETY: `memory_dc` was created above.
+                    let _ = unsafe { DeleteDC(memory_dc) };
+                    return Err(error);
+                }
+            };
+        // SAFETY: `memory_dc` and `bitmap` are live; restored in Drop.
+        let old_bitmap = unsafe { SelectObject(memory_dc, HGDIOBJ(bitmap.0)) };
+        if old_bitmap.is_invalid() {
+            // SAFETY: cleanup on failure.
+            let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+            // SAFETY: cleanup on failure.
+            let _ = unsafe { DeleteDC(memory_dc) };
+            return Err(windows::core::Error::from_thread());
+        }
+        let mut surface = Self {
+            width,
+            height,
+            memory_dc,
+            bitmap,
+            old_bitmap,
+            bits: bits as *mut u8,
+            factory: None,
+            dwrite: None,
+            target: None,
+        };
+        let (factory, dwrite, target) = create_dc_render_target()?;
+        bind_render_target(&target, surface.memory_dc, width, height)?;
+        surface.factory = Some(factory);
+        surface.dwrite = Some(dwrite);
+        surface.target = Some(target);
+        Ok(surface)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Clears the surface to transparent and runs `draw` in DIPs at `dpi`.
+    pub fn paint(&mut self, dpi: u32, draw: impl FnOnce(&mut Canvas<'_>)) -> Result<()> {
+        let (Some(factory), Some(dwrite), Some(target)) = (
+            self.factory.as_ref(),
+            self.dwrite.as_ref(),
+            self.target.as_ref(),
+        ) else {
+            return Err(windows::core::Error::from_thread());
+        };
+        begin_draw(target, dpi)?;
+        let mut canvas = Canvas::new(factory, dwrite, target, self.width, self.height, dpi);
+        draw(&mut canvas);
+        end_draw(target)
+    }
+
+    /// Top-down 32-bit premultiplied BGRA pixel slice (`width * height * 4` bytes).
+    pub fn pixels(&self) -> &[u8] {
+        let len = (self.width as usize) * (self.height as usize) * 4;
+        // SAFETY: `self.bits` owns `width * height * 4` valid bytes while `self.bitmap` is alive.
+        unsafe { std::slice::from_raw_parts(self.bits as *const u8, len) }
+    }
+}
+
+impl Drop for OffscreenSurface {
+    fn drop(&mut self) {
+        self.target = None;
+        self.dwrite = None;
+        self.factory = None;
+        // SAFETY: restores the original bitmap, then frees our DIB and memory DC.
+        unsafe {
+            let _ = SelectObject(self.memory_dc, self.old_bitmap);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.memory_dc);
+        }
+    }
 }
 
 #[cfg(test)]

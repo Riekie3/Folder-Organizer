@@ -16,6 +16,9 @@ pub struct CommandLine {
     pub data_dir: Option<PathBuf>,
     /// `--host=owned|child-defview|child-progman`: desktop host kind (default `Owned`).
     pub host_kind: DesktopHostKind,
+    /// `--render-samples <dir>`: renders the synthetic sample scene off-screen
+    /// into `<dir>` and exits cleanly without showing any window.
+    pub render_samples: Option<PathBuf>,
 }
 
 impl CommandLine {
@@ -33,6 +36,14 @@ impl CommandLine {
                     return Err("--data-dir needs a directory".to_string());
                 }
                 parsed.data_dir = Some(PathBuf::from(value));
+            } else if arg == "--render-samples" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--render-samples needs a directory".to_string())?;
+                if value.is_empty() {
+                    return Err("--render-samples needs a directory".to_string());
+                }
+                parsed.render_samples = Some(PathBuf::from(value));
             } else if let Some(text) = arg.to_str()
                 && let Some(value) = text.strip_prefix("--host=")
             {
@@ -58,6 +69,7 @@ mod tests {
             Ok(CommandLine {
                 data_dir: None,
                 host_kind: DesktopHostKind::Owned,
+                render_samples: None,
             })
         );
     }
@@ -69,6 +81,15 @@ mod tests {
             Ok(CommandLine {
                 data_dir: Some(PathBuf::from(r"C:\temp\gf-test")),
                 host_kind: DesktopHostKind::Owned,
+                render_samples: None,
+            })
+        );
+        assert_eq!(
+            parse(&["--render-samples", r"C:\temp\shots"]),
+            Ok(CommandLine {
+                data_dir: None,
+                host_kind: DesktopHostKind::Owned,
+                render_samples: Some(PathBuf::from(r"C:\temp\shots")),
             })
         );
     }
@@ -83,6 +104,10 @@ mod tests {
             parse(&["--data-dir", ""]),
             Err("--data-dir needs a directory".to_string())
         );
+        assert_eq!(
+            parse(&["--render-samples"]),
+            Err("--render-samples needs a directory".to_string())
+        );
     }
 
     #[test]
@@ -92,6 +117,7 @@ mod tests {
             Ok(CommandLine {
                 data_dir: Some(PathBuf::from(r"C:\gf")),
                 host_kind: DesktopHostKind::Owned,
+                render_samples: None,
             })
         );
         assert_eq!(
@@ -99,6 +125,7 @@ mod tests {
             Ok(CommandLine {
                 data_dir: None,
                 host_kind: DesktopHostKind::ChildDefView,
+                render_samples: None,
             })
         );
         assert_eq!(
@@ -106,6 +133,7 @@ mod tests {
             Ok(CommandLine {
                 data_dir: None,
                 host_kind: DesktopHostKind::ChildProgman,
+                render_samples: None,
             })
         );
     }
@@ -117,6 +145,7 @@ mod tests {
             Ok(CommandLine {
                 data_dir: Some(PathBuf::from(r"C:\second")),
                 host_kind: DesktopHostKind::Owned,
+                render_samples: None,
             })
         );
     }

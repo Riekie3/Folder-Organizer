@@ -236,12 +236,36 @@ impl FolderPopup {
 
     /// Supplies or replaces a decoded icon bitmap for one item (used by R2.8
     /// and synthetic rendering in R2.10).
-    #[allow(dead_code)] // Wired in R2.8 and R2.10.
     pub fn set_item_icon(&mut self, item_id: String, icon: PopupItemIcon) {
         self.icons.insert(item_id, icon);
     }
 
-    #[allow(dead_code)] // Used by controller in R2.8 and Phase 5.
+    /// Paints this popup's glass card and contents at an explicit `card_rect`
+    /// (used by `--render-samples` to composite into an off-screen scene).
+    pub fn paint_at(&mut self, canvas: &mut Canvas<'_>, card_rect: Rect) {
+        let card_screen_px = self.geometry.card_screen_px;
+        let card = &mut self.card;
+        let view = PopupContentView {
+            folder: &self.folder,
+            geometry: self.geometry,
+            appearance: &self.appearance,
+            header_icon: &self.header_icon,
+            close_path: &self.close_path,
+            fallback_doc_path: &self.fallback_doc_path,
+            fallback_folder_path: &self.fallback_folder_path,
+            fallback_globe_path: &self.fallback_globe_path,
+            icons: &self.icons,
+            hovered_close: self.hovered_close,
+            pressed_close: self.pressed_close,
+            hovered_item: self.hovered_item,
+            pressed_item: self.pressed_item,
+        };
+        let _ = card.paint(canvas, card_rect, card_screen_px, |c, rect| {
+            view.paint(c, rect);
+        });
+    }
+
+    #[allow(dead_code)] // Used by controller in Phase 5.
     pub fn folder_id(&self) -> &str {
         &self.folder.id
     }
