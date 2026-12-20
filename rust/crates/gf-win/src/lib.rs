@@ -3,6 +3,7 @@
 //! All `unsafe` Windows calls in the workspace live in this crate and in
 //! `gf-ui`; each block carries a `// SAFETY:` comment.
 
+pub mod capture;
 pub mod clock;
 pub mod com;
 pub mod desktop;

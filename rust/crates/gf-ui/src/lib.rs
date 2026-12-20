@@ -2,6 +2,7 @@
 //! components.
 
 pub mod geometry;
+pub mod glass;
 pub mod graphics;
 pub mod text;
 pub mod window;
