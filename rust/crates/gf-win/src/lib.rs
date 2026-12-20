@@ -1,1 +1,8 @@
 //! Windows interop for the Rust rebuild: Win32, COM, shell, capture and single-instance services.
+//!
+//! All `unsafe` Windows calls in the workspace live in this crate and in
+//! `gf-ui`; each block carries a `// SAFETY:` comment.
+
+pub mod clock;
+pub mod com;
+pub mod message_window;

@@ -1,0 +1,223 @@
+//! The single hidden message window and the UI thread's message loop.
+//!
+//! Worker threads post their results to this window with `PostMessageW`
+//! (section 4.1 of the plan); closing it (`WM_CLOSE`) destroys the window and
+//! ends the loop with exit code 0. A console Ctrl+C or Ctrl+Break asks the
+//! same window to close so the process exits the same clean way.
+
+use std::mem::size_of;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HCURSOR, HICON,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, UnregisterClassW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WNDCLASS_STYLES, WNDCLASSEXW,
+};
+use windows::core::{BOOL, PCWSTR, Result, w};
+
+/// Window class name of the app's hidden message window.
+pub const MESSAGE_WINDOW_CLASS: PCWSTR = w!("GlassFolders.HiddenWindow");
+/// Window title (never shown) of the hidden message window.
+pub const MESSAGE_WINDOW_TITLE: PCWSTR = w!("GlassFolders");
+
+/// The hidden top-level window that owns the UI thread's message queue.
+pub struct MessageWindow {
+    hwnd: HWND,
+    instance: HINSTANCE,
+}
+
+impl MessageWindow {
+    /// Registers the window class and creates the hidden top-level window.
+    pub fn create() -> Result<Self> {
+        // SAFETY: asking for the current executable's module needs no pointers.
+        let module = unsafe { GetModuleHandleW(None) }?;
+        let instance = HINSTANCE(module.0);
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: WNDCLASS_STYLES::default(),
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: HICON::default(),
+            hCursor: HCURSOR::default(),
+            hbrBackground: HBRUSH::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: MESSAGE_WINDOW_CLASS,
+            hIconSm: HICON::default(),
+        };
+        // SAFETY: `class` is a fully initialised WNDCLASSEXW that outlives the call.
+        let atom = unsafe { RegisterClassExW(&class) };
+        if atom == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+
+        // SAFETY: the class was just registered for `instance`; strings and
+        // parent/menu pointers are valid or null and the window is not shown.
+        let created = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                MESSAGE_WINDOW_CLASS,
+                MESSAGE_WINDOW_TITLE,
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        };
+        match created {
+            Ok(hwnd) => Ok(Self { hwnd, instance }),
+            Err(error) => {
+                // SAFETY: nothing uses the class any more, so remove the registration made above.
+                let _ = unsafe { UnregisterClassW(MESSAGE_WINDOW_CLASS, Some(instance)) };
+                Err(error)
+            }
+        }
+    }
+
+    /// The native window handle, for posts from worker threads and event hooks.
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+}
+
+impl Drop for MessageWindow {
+    fn drop(&mut self) {
+        // SAFETY: `hwnd` is the window created by `create` and owned by this value.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+        // SAFETY: the class was registered from `instance` in `create` and no window uses it now.
+        let _ = unsafe { UnregisterClassW(MESSAGE_WINDOW_CLASS, Some(self.instance)) };
+    }
+}
+
+/// Runs the UI thread's message loop until `WM_QUIT` and returns its exit code.
+pub fn run_message_loop() -> i32 {
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: `message` is a valid MSG buffer; zero filters retrieve every message.
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if result.0 == 0 {
+            return message.wParam.0 as i32;
+        }
+        if result.0 == -1 {
+            return -1;
+        }
+        // SAFETY: GetMessageW returned a message, so it is safe to translate and dispatch it.
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_DESTROY {
+        // SAFETY: PostQuitMessage only posts WM_QUIT to the calling thread's queue.
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    // SAFETY: unhandled messages are forwarded unchanged to the default window procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+static CONSOLE_TARGET: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Console Ctrl+C / Ctrl+Break handler that asks the hidden window to close
+/// (`WM_CLOSE`), so the message loop ends with exit code 0. Removed on drop.
+pub struct ConsoleCloseHandler {
+    _private: (),
+}
+
+impl ConsoleCloseHandler {
+    /// Installs the process-wide console handler; `target` is the hidden
+    /// message window it posts `WM_CLOSE` to.
+    pub fn install(target: HWND) -> Result<Self> {
+        CONSOLE_TARGET.store(target.0, Ordering::SeqCst);
+        // SAFETY: the handler is a valid `extern "system"` function and `add` is true.
+        if let Err(error) = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true) } {
+            CONSOLE_TARGET.store(std::ptr::null_mut(), Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(Self { _private: () })
+    }
+}
+
+impl Drop for ConsoleCloseHandler {
+    fn drop(&mut self) {
+        // SAFETY: removes the handler function registered in `install`.
+        let _ = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), false) };
+        CONSOLE_TARGET.store(std::ptr::null_mut(), Ordering::SeqCst);
+    }
+}
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    if !matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+        return BOOL::from(false);
+    }
+    let target = CONSOLE_TARGET.load(Ordering::SeqCst);
+    if target.is_null() {
+        return BOOL::from(false);
+    }
+    // SAFETY: `target` was stored from a live HWND by `install`; PostMessageW
+    // is callable from the system's handler thread and only posts WM_CLOSE.
+    let posted =
+        unsafe { PostMessageW(Some(HWND(target)), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok();
+    BOOL::from(posted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The window class is process-wide, so the tests that create the hidden
+    /// window must not overlap.
+    static WINDOW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn hidden_window_quits_the_loop_with_zero_on_wm_close() {
+        let _lock = WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let window = MessageWindow::create().expect("create hidden message window");
+        assert!(!window.hwnd().is_invalid());
+        // SAFETY: the window exists until `window` is dropped, and the message is posted from this thread.
+        unsafe {
+            PostMessageW(Some(window.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0))
+                .expect("post WM_CLOSE");
+        }
+        assert_eq!(run_message_loop(), 0);
+    }
+
+    #[test]
+    fn console_ctrl_c_and_break_close_the_hidden_window() {
+        for event in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            let _lock = WINDOW_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let window = MessageWindow::create().expect("create hidden message window");
+            let handler = ConsoleCloseHandler::install(window.hwnd()).expect("install handler");
+            // SAFETY: calls the handler exactly as the system would for a
+            // console control event while its target window is alive.
+            let handled = unsafe { console_ctrl_handler(event) };
+            assert_ne!(handled, BOOL::from(false), "event {event} was not handled");
+            assert_eq!(run_message_loop(), 0);
+            drop(handler);
+            drop(window);
+        }
+    }
+}

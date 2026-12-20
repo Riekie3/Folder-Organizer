@@ -1,0 +1,4 @@
+// Application icon and manifest for GlassFolders.exe.
+// Paths are relative to this crate folder (rust\crates\gf-app).
+1 ICON "../../../assets/app.ico"
+1 24 "../../../src/GlassFolders.App/app.manifest"

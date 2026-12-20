@@ -1,0 +1,92 @@
+//! Command line parsing.
+//!
+//! R2.1 wires only the dev-only `--data-dir <dir>` override (section 5.5).
+//! The C# flags (`--tray`, `--reset`, `--host=`) and the other dev flag
+//! (`--render-samples <dir>`) are read by the steps that implement them.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CommandLine {
+    /// `--data-dir <dir>`: overrides the roaming data root (`<dir>`) and the
+    /// local data root (`<dir>\local`) through `AppPaths::with_data_dir`.
+    pub data_dir: Option<PathBuf>,
+}
+
+impl CommandLine {
+    /// Parses the arguments after the executable name. Unknown arguments are
+    /// ignored for now, like the C# app ignores arguments it does not know.
+    pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut parsed = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--data-dir" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--data-dir needs a directory".to_string())?;
+                if value.is_empty() {
+                    return Err("--data-dir needs a directory".to_string());
+                }
+                parsed.data_dir = Some(PathBuf::from(value));
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<CommandLine, String> {
+        CommandLine::parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn no_arguments_means_default_data_paths() {
+        assert_eq!(parse(&[]), Ok(CommandLine { data_dir: None }));
+    }
+
+    #[test]
+    fn data_dir_takes_the_following_argument() {
+        assert_eq!(
+            parse(&["--data-dir", r"C:\temp\gf-test"]),
+            Ok(CommandLine {
+                data_dir: Some(PathBuf::from(r"C:\temp\gf-test")),
+            })
+        );
+    }
+
+    #[test]
+    fn missing_or_empty_data_dir_is_an_error() {
+        assert_eq!(
+            parse(&["--data-dir"]),
+            Err("--data-dir needs a directory".to_string())
+        );
+        assert_eq!(
+            parse(&["--data-dir", ""]),
+            Err("--data-dir needs a directory".to_string())
+        );
+    }
+
+    #[test]
+    fn flags_not_yet_wired_are_ignored() {
+        assert_eq!(
+            parse(&["--tray", "--reset", "--host=owned", "--data-dir", r"C:\gf",]),
+            Ok(CommandLine {
+                data_dir: Some(PathBuf::from(r"C:\gf")),
+            })
+        );
+    }
+
+    #[test]
+    fn the_last_data_dir_wins() {
+        assert_eq!(
+            parse(&["--data-dir", r"C:\first", "--data-dir", r"C:\second"]),
+            Ok(CommandLine {
+                data_dir: Some(PathBuf::from(r"C:\second")),
+            })
+        );
+    }
+}
