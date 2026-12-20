@@ -36,16 +36,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, HICON, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UnregisterClassW,
-    UpdateLayeredWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASS_STYLES,
+    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, HICON, HTCLIENT, HTTRANSPARENT, IDC_ARROW,
+    IDC_HAND, IDC_IBEAM, KillTimer, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UnregisterClassW, UpdateLayeredWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_CHAR, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     WNDCLASSEXW, WS_EX_LAYERED, WS_POPUP, XBUTTON1, XBUTTON2,
 };
 use windows::core::{Error, PCWSTR, Result};
@@ -67,6 +72,37 @@ pub enum MouseButton {
     Middle,
     X1,
     X2,
+}
+
+/// Standard system pointer shapes used by controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorKind {
+    #[default]
+    Arrow,
+    Hand,
+    IBeam,
+}
+
+/// Keyboard modifier state captured at the time of an input event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl Modifiers {
+    /// Reads the current Shift / Ctrl / Alt key state on this thread.
+    pub fn current() -> Self {
+        // SAFETY: GetKeyState reads this thread's input state with no side effects.
+        unsafe {
+            Self {
+                shift: GetKeyState(VK_SHIFT.0 as i32) < 0,
+                ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0,
+                alt: GetKeyState(VK_MENU.0 as i32) < 0,
+            }
+        }
+    }
 }
 
 /// A stateless window-procedure rule that runs before the window's state is
@@ -162,6 +198,49 @@ impl WindowContext {
         // re-enters the window procedure synchronously.
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
+
+    /// Reads the current keyboard modifiers (Shift, Ctrl, Alt).
+    pub fn modifiers(&self) -> Modifiers {
+        Modifiers::current()
+    }
+
+    /// Sets the system pointer cursor immediately.
+    pub fn set_cursor(&self, kind: CursorKind) {
+        let id = match kind {
+            CursorKind::Arrow => IDC_ARROW,
+            CursorKind::Hand => IDC_HAND,
+            CursorKind::IBeam => IDC_IBEAM,
+        };
+        // SAFETY: `id` is a predefined Windows cursor integer atom.
+        if let Ok(cursor) = unsafe { LoadCursorW(None, id) } {
+            // SAFETY: `cursor` is a shared system cursor handle.
+            let _ = unsafe { SetCursor(Some(cursor)) };
+        }
+    }
+
+    /// Captures mouse input to this window (e.g. while dragging a slider or scrollbar).
+    pub fn set_capture(&self) {
+        // SAFETY: `self.hwnd` is live on this thread.
+        let _ = unsafe { SetCapture(self.hwnd) };
+    }
+
+    /// Releases mouse capture previously acquired by [`Self::set_capture`].
+    pub fn release_capture(&self) {
+        // SAFETY: releases mouse capture on this thread if held.
+        let _ = unsafe { ReleaseCapture() };
+    }
+
+    /// Starts or resets a periodic Win32 timer on this window.
+    pub fn set_timer(&self, id: usize, interval_ms: u32) {
+        // SAFETY: `self.hwnd` is live; NULL timer proc posts `WM_TIMER`.
+        let _ = unsafe { SetTimer(Some(self.hwnd), id, interval_ms.max(1), None) };
+    }
+
+    /// Stops a Win32 timer previously started with [`Self::set_timer`].
+    pub fn kill_timer(&self, id: usize) {
+        // SAFETY: `self.hwnd` is live; safe even if the timer is not active.
+        let _ = unsafe { KillTimer(Some(self.hwnd), id) };
+    }
 }
 
 /// Receives painting, DPI and mouse events from a [`LayeredWindow`].
@@ -201,6 +280,15 @@ pub trait WindowHandler: std::any::Any {
     /// A mouse button was released inside the window.
     fn mouse_up(&mut self, _ctx: &WindowContext, _button: MouseButton, _x: f32, _y: f32) {}
 
+    /// A mouse button was double-clicked inside the window.
+    fn mouse_double_click(&mut self, _ctx: &WindowContext, _button: MouseButton, _x: f32, _y: f32) {
+    }
+
+    /// Returns the pointer cursor shape for client point `(x, y)` in DIPs.
+    fn cursor_at(&self, _x: f32, _y: f32) -> CursorKind {
+        CursorKind::Arrow
+    }
+
     /// The vertical wheel was turned; `delta` is the raw wheel delta
     /// (`WHEEL_DELTA` = 120 per notch).
     fn mouse_wheel(&mut self, _ctx: &WindowContext, _delta: i32, _x: f32, _y: f32) {}
@@ -211,6 +299,22 @@ pub trait WindowHandler: std::any::Any {
     /// A non-system key was pressed while this window has keyboard focus
     /// (`WM_KEYDOWN`; `vk` is the virtual-key code, e.g. `VK_ESCAPE`).
     fn key_down(&mut self, _ctx: &WindowContext, _vk: u32) {}
+
+    /// A non-system key was released (`WM_KEYUP`).
+    fn key_up(&mut self, _ctx: &WindowContext, _vk: u32) {}
+
+    /// A translated Unicode character arrived (`WM_CHAR`, with UTF-16 surrogate
+    /// pairs already assembled into one `char`).
+    fn char_input(&mut self, _ctx: &WindowContext, _ch: char) {}
+
+    /// Keyboard focus entered (`true`) or left (`false`) this window.
+    fn focus_changed(&mut self, _ctx: &WindowContext, _focused: bool) {}
+
+    /// A periodic Win32 timer started with [`WindowContext::set_timer`] elapsed.
+    fn timer(&mut self, _ctx: &WindowContext, _id: usize) {}
+
+    /// Windows broadcast `WM_SETTINGCHANGE` (e.g. `"ImmersiveColorSet"`).
+    fn setting_change(&mut self, _ctx: &WindowContext, _area: Option<&str>) {}
 
     /// The window lost activation (`WM_ACTIVATE` with `WA_INACTIVE`).
     fn deactivated(&mut self, _ctx: &WindowContext) {}
@@ -424,6 +528,7 @@ struct WindowState {
     surface: Option<Surface>,
     dpi: u32,
     tracking_mouse_leave: bool,
+    pending_high_surrogate: Option<u16>,
     ready: bool,
 }
 
@@ -624,7 +729,7 @@ impl LayeredWindow {
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }?;
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: WNDCLASS_STYLES::default(),
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -649,6 +754,7 @@ impl LayeredWindow {
                 surface: None,
                 dpi: 96,
                 tracking_mouse_leave: false,
+                pending_high_surrogate: None,
                 ready: false,
             }),
             destroyed: Cell::new(false),
@@ -1125,6 +1231,19 @@ unsafe extern "system" fn window_proc(
             dispatch_mouse_button(hwnd, MouseButton::Left, true, lparam);
             LRESULT(0)
         }
+        WM_LBUTTONDBLCLK => {
+            with_state(hwnd, |state| {
+                if !state.ready {
+                    return;
+                }
+                let (x, y) = client_dips(lparam, state.dpi);
+                let ctx = WindowContext::new(hwnd, state.dpi);
+                state
+                    .handler
+                    .mouse_double_click(&ctx, MouseButton::Left, x, y);
+            });
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             dispatch_mouse_button(hwnd, MouseButton::Left, false, lparam);
             LRESULT(0)
@@ -1177,6 +1296,41 @@ unsafe extern "system" fn window_proc(
             });
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let kind = with_state(hwnd, |state| {
+                    if !state.ready {
+                        return CursorKind::Arrow;
+                    }
+                    let mut pt = POINT::default();
+                    // SAFETY: `pt` is a valid stack out buffer.
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                        // SAFETY: converts screen point to client pixels.
+                        let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+                        let scale = 96.0 / state.dpi.max(1) as f32;
+                        state
+                            .handler
+                            .cursor_at(pt.x as f32 * scale, pt.y as f32 * scale)
+                    } else {
+                        CursorKind::Arrow
+                    }
+                })
+                .unwrap_or(CursorKind::Arrow);
+                let id = match kind {
+                    CursorKind::Arrow => IDC_ARROW,
+                    CursorKind::Hand => IDC_HAND,
+                    CursorKind::IBeam => IDC_IBEAM,
+                };
+                // SAFETY: `id` is a predefined cursor integer atom.
+                if let Ok(cursor) = unsafe { LoadCursorW(None, id) } {
+                    // SAFETY: sets the cursor for the current mouse position.
+                    let _ = unsafe { SetCursor(Some(cursor)) };
+                }
+                return LRESULT(1);
+            }
+            // SAFETY: non-client cursor areas fall back to Windows default.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u32;
             with_state(hwnd, |state| {
@@ -1185,6 +1339,87 @@ unsafe extern "system" fn window_proc(
                 }
                 let ctx = WindowContext::new(hwnd, state.dpi);
                 state.handler.key_down(&ctx, vk);
+            });
+            LRESULT(0)
+        }
+        WM_KEYUP => {
+            let vk = wparam.0 as u32;
+            with_state(hwnd, |state| {
+                if !state.ready {
+                    return;
+                }
+                let ctx = WindowContext::new(hwnd, state.dpi);
+                state.handler.key_up(&ctx, vk);
+            });
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let unit = (wparam.0 & 0xFFFF) as u16;
+            with_state(hwnd, |state| {
+                if !state.ready {
+                    return;
+                }
+                let ch = if (0xD800..=0xDBFF).contains(&unit) {
+                    state.pending_high_surrogate = Some(unit);
+                    None
+                } else if (0xDC00..=0xDFFF).contains(&unit) {
+                    state.pending_high_surrogate.take().and_then(|high| {
+                        let code =
+                            0x10000 + (((high as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                        char::from_u32(code)
+                    })
+                } else {
+                    state.pending_high_surrogate = None;
+                    char::from_u32(unit as u32)
+                };
+                if let Some(ch) = ch {
+                    let ctx = WindowContext::new(hwnd, state.dpi);
+                    state.handler.char_input(&ctx, ch);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            with_state(hwnd, |state| {
+                if !state.ready {
+                    return;
+                }
+                let ctx = WindowContext::new(hwnd, state.dpi);
+                state.handler.focus_changed(&ctx, true);
+            });
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            with_state(hwnd, |state| {
+                if !state.ready {
+                    return;
+                }
+                state.pending_high_surrogate = None;
+                let ctx = WindowContext::new(hwnd, state.dpi);
+                state.handler.focus_changed(&ctx, false);
+            });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let id = wparam.0;
+            with_state(hwnd, |state| {
+                if !state.ready {
+                    return;
+                }
+                let ctx = WindowContext::new(hwnd, state.dpi);
+                state.handler.timer(&ctx, id);
+            });
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            // SAFETY: called synchronously during WM_SETTINGCHANGE with Windows' lParam.
+            let area = unsafe { gf_win::capture::setting_change_name(lparam) };
+            with_state(hwnd, |state| {
+                if !state.ready {
+                    return;
+                }
+                let ctx = WindowContext::new(hwnd, state.dpi);
+                state.handler.setting_change(&ctx, area.as_deref());
             });
             LRESULT(0)
         }

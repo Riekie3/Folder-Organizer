@@ -7,4 +7,5 @@ pub mod glass;
 pub mod graphics;
 pub mod text;
 pub mod theme;
+pub mod widget;
 pub mod window;

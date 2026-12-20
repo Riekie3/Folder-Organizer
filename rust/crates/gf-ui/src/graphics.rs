@@ -16,13 +16,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_MITER,
-    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -282,6 +282,10 @@ impl Rect {
 
     pub fn height(self) -> f32 {
         self.bottom - self.top
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
     pub(crate) fn to_d2d(self) -> D2D_RECT_F {
@@ -670,6 +674,67 @@ impl<'a> Canvas<'a> {
         let rounded = rounded_rect(rect, radius);
         // SAFETY: `rounded` and `d2d_brush` live for the call.
         unsafe { self.target.FillRoundedRectangle(&rounded, &d2d_brush) };
+    }
+
+    /// Clips all drawing inside `draw` to the axis-aligned rectangle `rect`.
+    pub fn with_clip_rect(&mut self, rect: Rect, draw: impl FnOnce(&mut Canvas<'_>)) {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let d2d = rect.to_d2d();
+        // SAFETY: `d2d` lives for PushAxisAlignedClip and is paired with PopAxisAlignedClip.
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&d2d, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        draw(self);
+        // SAFETY: matches PushAxisAlignedClip above.
+        unsafe { self.target.PopAxisAlignedClip() };
+    }
+
+    /// Fills an ellipse centred at `(cx, cy)` with radii `(rx, ry)` DIPs.
+    pub fn fill_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
+        if color.a <= 0.0 || rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        let Ok(brush) = self.solid_brush(color) else {
+            return;
+        };
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: rx,
+            radiusY: ry,
+        };
+        // SAFETY: `ellipse` and `brush` live for the call.
+        unsafe { self.target.FillEllipse(&ellipse, &brush) };
+    }
+
+    /// Strokes an ellipse centred at `(cx, cy)` with radii `(rx, ry)` DIPs.
+    pub fn draw_ellipse(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        stroke_width: f32,
+        color: Color,
+    ) {
+        if color.a <= 0.0 || rx <= 0.0 || ry <= 0.0 || stroke_width <= 0.0 {
+            return;
+        }
+        let Ok(brush) = self.solid_brush(color) else {
+            return;
+        };
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: rx,
+            radiusY: ry,
+        };
+        // SAFETY: `ellipse` and `brush` live for the call.
+        unsafe {
+            self.target
+                .DrawEllipse(&ellipse, &brush, stroke_width, None);
+        }
     }
 
     /// Draws an in-memory premultiplied BGRA bitmap into `dst` (optionally
