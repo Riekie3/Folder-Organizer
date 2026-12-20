@@ -14,9 +14,9 @@ use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsole
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HCURSOR, HICON,
-    MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_DESTROY, WNDCLASS_STYLES, WNDCLASSEXW,
+    KillTimer, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetTimer, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -124,7 +124,7 @@ pub fn run_message_loop_with(
         }
         if !dispatch_target.0.is_null()
             && message.hwnd == dispatch_target
-            && (WM_APP..=0xBFFF).contains(&message.message)
+            && ((WM_APP..=0xBFFF).contains(&message.message) || message.message == WM_TIMER)
         {
             on_app_message(message.message, message.wParam, message.lParam);
             continue;
@@ -142,6 +142,18 @@ pub fn run_message_loop_with(
 pub fn post_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<()> {
     // SAFETY: PostMessageW enqueues the message without blocking or retaining pointers.
     unsafe { PostMessageW(Some(hwnd), msg, wparam, lparam) }
+}
+
+/// Arms or resets a Win32 timer on `hwnd` delivering `WM_TIMER` with `id`.
+pub fn set_timer(hwnd: HWND, id: usize, delay_ms: u32) {
+    // SAFETY: `hwnd` is live on this UI thread; NULL proc posts `WM_TIMER`.
+    let _ = unsafe { SetTimer(Some(hwnd), id, delay_ms.max(1), None) };
+}
+
+/// Cancels a Win32 timer previously armed on `hwnd`.
+pub fn kill_timer(hwnd: HWND, id: usize) {
+    // SAFETY: `hwnd` is live; safe even if no timer with `id` is active.
+    let _ = unsafe { KillTimer(Some(hwnd), id) };
 }
 
 /// Drains the messages currently queued for the calling thread, dispatching

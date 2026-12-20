@@ -19,6 +19,7 @@ mod desktop;
 mod gallery;
 mod icon_cache;
 mod popup;
+mod recovery;
 mod samples;
 mod tile;
 
@@ -43,17 +44,23 @@ use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, post_message, run_message_loop_with,
 };
 use gf_win::shell::launch::ShellLauncher;
+use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
 use icon_cache::{IconCacheService, LoadedItemIcon};
 use popup::FolderPopup;
+use recovery::{ExplorerRecoveryDriver, RECOVERY_TIMER_ID, verify_all_surfaces};
 use tile::{FALLBACK_CELL_HEIGHT_DIP, FALLBACK_CELL_WIDTH_DIP, FolderTile};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+use windows::Win32::UI::WindowsAndMessaging::{WM_APP, WM_TIMER};
 
 const WM_APP_TILE_CLICKED: u32 = WM_APP + 0x10;
 const WM_APP_POPUP_CLOSE: u32 = WM_APP + 0x11;
 const WM_APP_ICON_READY: u32 = WM_APP + 0x12;
 const WM_APP_GALLERY_THEME: u32 = WM_APP + 0x13;
 const WM_APP_GALLERY_CLOSE: u32 = WM_APP + 0x14;
+const WM_APP_SHELL_LOST: u32 = WM_APP + 0x15;
+const WM_APP_SHELL_READY: u32 = WM_APP + 0x16;
+const WM_APP_SYSTEM_RESUMED: u32 = WM_APP + 0x17;
+const WM_APP_DISPLAY_CHANGED: u32 = WM_APP + 0x18;
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -96,14 +103,14 @@ fn run() -> u8 {
         Some(dir) => AppPaths::with_data_dir(dir),
         None => AppPaths::resolve(),
     };
-    let log = DiagnosticService::new(paths.logs_dir(), LocalTimeClock);
+    let log = Arc::new(DiagnosticService::new(paths.logs_dir(), LocalTimeClock));
     log.log_info(&format!(
         "Starting GlassFolders (host={:?}, pid={})",
         command_line.host_kind,
         std::process::id()
     ));
 
-    match run_ui(&paths, &log) {
+    match run_ui(&paths, Arc::clone(&log)) {
         Ok(code) => code,
         Err(message) => {
             log.log_error(&message, None);
@@ -191,7 +198,7 @@ fn run_gallery() -> Result<u8, String> {
 
 /// Creates the apartment, hidden window, console handler and desktop folder
 /// tiles, then runs the message loop until `WM_QUIT`.
-fn run_ui(paths: &AppPaths, log: &DiagnosticService) -> Result<u8, String> {
+fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
     let apartment = ComApartment::init_apartment()
         .map_err(|error| format!("COM apartment initialisation failed: {error}"))?;
     let window = MessageWindow::create()
@@ -215,13 +222,35 @@ fn run_ui(paths: &AppPaths, log: &DiagnosticService) -> Result<u8, String> {
     let mut icon_cache = IconCacheService::new(paths.icon_cache_dir().to_path_buf());
     let pending_icons: Arc<Mutex<Vec<LoadedItemIcon>>> = Arc::new(Mutex::new(Vec::new()));
 
+    let dispatch_hwnd = window.hwnd();
+    let watch_hwnd = dispatch_hwnd;
+    let mut shell_watcher = match ShellWatcher::new(move |event| {
+        let msg = match event {
+            ShellEvent::ShellLost => WM_APP_SHELL_LOST,
+            ShellEvent::ShellReady => WM_APP_SHELL_READY,
+            ShellEvent::SystemResumed => WM_APP_SYSTEM_RESUMED,
+            ShellEvent::DisplayChanged | ShellEvent::DpiChanged => WM_APP_DISPLAY_CHANGED,
+            ShellEvent::SettingChanged(_) => return,
+        };
+        let _ = post_message(watch_hwnd, msg, WPARAM(0), LPARAM(0));
+    }) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            log.log_warn(&format!("Could not start ShellWatcher: {error}"), None);
+            None
+        }
+    };
+
     let mut host = ProgmanOwnedHost::new();
-    let mut tile_surfaces = create_prototype_tiles(&mut host, &folders, window.hwnd(), log);
+    let mut tile_surfaces = create_prototype_tiles(&mut host, &folders, dispatch_hwnd, &log);
+    if let (Some(watcher), Some(desktop)) = (shell_watcher.as_mut(), host.desktop()) {
+        watcher.watch(desktop.progman);
+    }
+    let mut recovery = ExplorerRecoveryDriver::new(Arc::clone(&log), Some(dispatch_hwnd), None);
     let mut active_popup: Option<LayeredWindow> = None;
     let mut last_popup_closed: Option<(usize, Instant)> = None;
 
     log.log_info("Hidden message window created; entering the message loop");
-    let dispatch_hwnd = window.hwnd();
     let code = run_message_loop_with(dispatch_hwnd, |msg, wparam, _lparam| match msg {
         WM_APP_TILE_CLICKED => {
             let index = wparam.0;
@@ -320,9 +349,27 @@ fn run_ui(paths: &AppPaths, log: &DiagnosticService) -> Result<u8, String> {
             last_popup_closed = Some((wparam.0, Instant::now()));
             log.log_info("Closed prototype popup");
         }
+        WM_APP_SHELL_LOST => {
+            active_popup = None;
+            recovery.notify_shell_lost();
+        }
+        WM_APP_SHELL_READY => {
+            recovery.notify_shell_ready();
+        }
+        WM_APP_SYSTEM_RESUMED => {
+            recovery.notify_system_resume(|| verify_all_surfaces(&host, &tile_surfaces));
+        }
+        WM_APP_DISPLAY_CHANGED => {
+            recovery.verify_or_recover(|| verify_all_surfaces(&host, &tile_surfaces));
+        }
+        WM_TIMER if wparam.0 == RECOVERY_TIMER_ID => {
+            recovery.on_timer_desktop(&mut host, &tile_surfaces, shell_watcher.as_mut(), &log);
+        }
         _ => {}
     });
 
+    recovery.dispose();
+    drop(shell_watcher);
     drop(active_popup);
     for surface in &mut tile_surfaces {
         surface.dispose();
