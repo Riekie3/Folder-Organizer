@@ -14,8 +14,9 @@ use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsole
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HCURSOR, HICON,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, UnregisterClassW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WNDCLASS_STYLES, WNDCLASSEXW,
+    MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY,
+    WNDCLASS_STYLES, WNDCLASSEXW,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -117,6 +118,29 @@ pub fn run_message_loop() -> i32 {
             DispatchMessageW(&message);
         }
     }
+}
+
+/// Drains the messages currently queued for the calling thread, dispatching
+/// each one synchronously.
+pub fn pump_pending_messages() {
+    let mut message = MSG::default();
+    // SAFETY: `message` is a valid MSG buffer; PM_REMOVE drains this thread's
+    // queue and each returned message is dispatched immediately on this thread.
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+/// Sends a message synchronously to `hwnd` on the calling thread.
+///
+/// Callers passing a pointer in `lparam` must keep the pointee valid for the
+/// duration of the call.
+pub fn send_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: SendMessageW only delivers the values to the window procedure.
+    unsafe { SendMessageW(hwnd, msg, Some(wparam), Some(lparam)) }
 }
 
 unsafe extern "system" fn window_proc(

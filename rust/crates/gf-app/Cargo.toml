@@ -11,7 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 gf-core = { path = "../gf-core" }
+gf-ui = { path = "../gf-ui" }
 gf-win = { path = "../gf-win" }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 embed-resource = "3"

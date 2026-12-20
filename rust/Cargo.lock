@@ -196,7 +196,9 @@ version = "0.1.0"
 dependencies = [
  "embed-resource",
  "gf-core",
+ "gf-ui",
  "gf-win",
+ "windows",
 ]
 
 [[package]]

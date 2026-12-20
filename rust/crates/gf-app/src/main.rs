@@ -12,6 +12,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod args;
+// Wired into the controller in R2.4; the host API is exercised by this
+// crate's unit tests until then.
+#[allow(dead_code)]
+mod desktop;
 
 use std::process::ExitCode;
 

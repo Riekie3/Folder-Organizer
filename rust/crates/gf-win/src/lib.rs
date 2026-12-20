@@ -5,4 +5,5 @@
 
 pub mod clock;
 pub mod com;
+pub mod desktop;
 pub mod message_window;
