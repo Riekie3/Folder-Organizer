@@ -11,13 +11,12 @@
 
 use std::fmt;
 
-use gf_ui::graphics::Canvas;
-use gf_ui::window::{LayeredWindow, MouseButton, WindowContext, WindowHandler, WindowOptions};
+use gf_ui::window::{LayeredWindow, WindowHandler, WindowOptions};
 use gf_win::desktop::{
     DesktopWindows, is_visible, is_window, move_owned, owned_host_message, owner, set_owner,
     show_owned_at_bottom, show_owned_pinned, window_rect,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -158,67 +157,6 @@ pub trait DesktopHost {
     fn is_attached(&self, surface: &DesktopSurface) -> bool;
 }
 
-/// Applies the `ProgmanOwnedHost` window-procedure rules before delegating to
-/// the tile's own handler.
-struct OwnedSurfaceHandler {
-    content: Box<dyn WindowHandler>,
-}
-
-impl WindowHandler for OwnedSurfaceHandler {
-    fn paint(&mut self, canvas: &mut Canvas<'_>) {
-        self.content.paint(canvas);
-    }
-
-    fn dpi_changed(&mut self, ctx: &WindowContext, dpi: u32) {
-        self.content.dpi_changed(ctx, dpi);
-    }
-
-    fn size_changed(&mut self, ctx: &WindowContext, width_dips: f32, height_dips: f32) {
-        self.content.size_changed(ctx, width_dips, height_dips);
-    }
-
-    fn hit_test(&self, x: f32, y: f32) -> bool {
-        self.content.hit_test(x, y)
-    }
-
-    fn mouse_move(&mut self, ctx: &WindowContext, x: f32, y: f32) {
-        self.content.mouse_move(ctx, x, y);
-    }
-
-    fn mouse_leave(&mut self, ctx: &WindowContext) {
-        self.content.mouse_leave(ctx);
-    }
-
-    fn mouse_down(&mut self, ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
-        self.content.mouse_down(ctx, button, x, y);
-    }
-
-    fn mouse_up(&mut self, ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
-        self.content.mouse_up(ctx, button, x, y);
-    }
-
-    fn mouse_wheel(&mut self, ctx: &WindowContext, delta: i32, x: f32, y: f32) {
-        self.content.mouse_wheel(ctx, delta, x, y);
-    }
-
-    fn mouse_hwheel(&mut self, ctx: &WindowContext, delta: i32, x: f32, y: f32) {
-        self.content.mouse_hwheel(ctx, delta, x, y);
-    }
-
-    fn raw_message(
-        &mut self,
-        ctx: &WindowContext,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> Option<LRESULT> {
-        if let Some(result) = owned_host_message(ctx.hwnd(), msg, wparam, lparam) {
-            return Some(result);
-        }
-        self.content.raw_message(ctx, msg, wparam, lparam)
-    }
-}
-
 /// Option A from `ProgmanOwnedHost.cs`: each surface is a top-level popup
 /// owned by Progman. Owned windows stay above their owner, so the surface
 /// sits just above the desktop and below normal app windows. `WS_EX_TOOLWINDOW`
@@ -282,10 +220,14 @@ impl DesktopHost for ProgmanOwnedHost {
             style: WS_POPUP | WS_CLIPCHILDREN,
             ex_style: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             owner: None,
+            // C# source.AddHook(WndProc). A filter rather than the content's
+            // raw hook, so the rules also apply to the messages its own
+            // ShowWindow/SetWindowPos calls send back re-entrantly.
+            message_filter: Some(owned_host_message),
         };
-        let window = LayeredWindow::new(options, OwnedSurfaceHandler { content })?;
+        let window = LayeredWindow::new_boxed(options, content)?;
         let hwnd = window.hwnd();
-        // C#: source.AddHook(WndProc); var surface = ...; Attach(surface.Hwnd);
+        // C#: var surface = ...; Attach(surface.Hwnd);
         // SetWindowPos(surface.Hwnd, HWND_BOTTOM, x, y, 0, 0, SWP_NOSIZE |
         // SWP_NOACTIVATE | SWP_SHOWWINDOW).
         set_owner(hwnd, desktop.progman);
@@ -335,7 +277,7 @@ impl DesktopHost for ProgmanOwnedHost {
 mod tests {
     use std::sync::{Mutex, MutexGuard};
 
-    use gf_ui::graphics::{Color, Rect};
+    use gf_ui::graphics::{Canvas, Color, Rect};
     use gf_ui::window::WindowOptions;
     use gf_win::desktop::{
         DesktopWindows, ex_style, foreground_window, is_window, owner, style, window_title,

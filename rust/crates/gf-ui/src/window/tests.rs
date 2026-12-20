@@ -10,13 +10,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, GetSystemMetrics, GetWindowRect, HTCLIENT, HTTRANSPARENT,
-    HWND_TOPMOST, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursorPos, SetWindowPos,
-    TranslateMessage, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WindowFromPoint, XBUTTON1,
-    XBUTTON2,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics, GetWindowRect, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IsWindow, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursorPos, SetWindowPos, TranslateMessage, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WindowFromPoint, XBUTTON1, XBUTTON2,
 };
 
 use super::{
@@ -939,4 +939,182 @@ fn transparent_pixels_pass_clicks_to_the_window_behind() {
         behind_before,
         "the window behind must not receive clicks on painted pixels"
     );
+}
+
+/// Calls back into its own window from inside handler callbacks, the way a
+/// tile drag (SetWindowPos), a native menu loop (nested WM_PAINT) or a popup
+/// closing itself (DestroyWindow) will.
+struct ReentrantHandler {
+    paints: Arc<AtomicUsize>,
+    callback_finished: Arc<AtomicUsize>,
+    dropped_after_callback: Arc<AtomicUsize>,
+}
+
+impl WindowHandler for ReentrantHandler {
+    fn paint(&mut self, canvas: &mut Canvas<'_>) {
+        self.paints.fetch_add(1, Ordering::SeqCst);
+        let (width, height) = canvas.size_dips();
+        canvas.fill_rect(
+            Rect::from_xywh(0.0, 0.0, width, height),
+            Color::from_rgba8(255, 255, 255, 1),
+        );
+    }
+
+    fn mouse_down(&mut self, ctx: &WindowContext, button: MouseButton, _x: f32, _y: f32) {
+        let hwnd = ctx.hwnd();
+        match button {
+            MouseButton::Left => {
+                // SAFETY: live window; sends WM_WINDOWPOSCHANGING/WM_SIZE back
+                // into this window while its state is borrowed.
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        150,
+                        90,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            MouseButton::Middle => {
+                // SAFETY: a synchronous WM_PAINT re-enters this window.
+                unsafe { SendMessageW(hwnd, WM_PAINT, None, None) };
+            }
+            MouseButton::Right => {
+                // SAFETY: destroys this live window from inside its own
+                // callback; WM_NCDESTROY must defer freeing the state.
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+            _ => {}
+        }
+        self.callback_finished.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for ReentrantHandler {
+    fn drop(&mut self) {
+        let finished = self.callback_finished.load(Ordering::SeqCst);
+        self.dropped_after_callback
+            .store(finished, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn reentrant_messages_from_handler_callbacks_are_safe() {
+    let _guard = lock();
+    let paints = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let dropped_after = Arc::new(AtomicUsize::new(usize::MAX));
+    let mut options = WindowOptions::new("reentrant-test", 60, 60, 40.0, 30.0);
+    options.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let window = LayeredWindow::new(
+        options,
+        ReentrantHandler {
+            paints: paints.clone(),
+            callback_finished: finished.clone(),
+            dropped_after_callback: dropped_after.clone(),
+        },
+    )
+    .unwrap();
+    let hwnd = window.hwnd();
+
+    // Resize from inside a callback: the nested WM_SIZE cannot reach the
+    // state, so the next paint brings the surface to the client size.
+    // SAFETY: synchronous message to the live window on this thread.
+    unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pack_xy(1, 1))) };
+    window.redraw_now().unwrap();
+    assert_eq!(window.size_pixels(), (150, 90));
+    assert_eq!(window.alpha_at(149, 89), Some(1));
+
+    // A WM_PAINT sent while the state is borrowed is replayed afterwards
+    // (hidden or offscreen windows get no WM_PAINT; alpha 1 keeps it unseen).
+    window.show_no_activate();
+    pump_messages();
+    let before = paints.load(Ordering::SeqCst);
+    // SAFETY: as above.
+    unsafe { SendMessageW(hwnd, WM_MBUTTONDOWN, None, Some(pack_xy(1, 1))) };
+    assert_eq!(
+        paints.load(Ordering::SeqCst),
+        before,
+        "nested paint deferred"
+    );
+    pump_messages();
+    assert_eq!(
+        paints.load(Ordering::SeqCst),
+        before + 1,
+        "deferred paint ran"
+    );
+
+    // Destroying the window from inside its own callback frees the state
+    // (and drops the handler) only after the callback has returned.
+    // SAFETY: as above.
+    unsafe { SendMessageW(hwnd, WM_RBUTTONDOWN, None, Some(pack_xy(1, 1))) };
+    // SAFETY: IsWindow only inspects the handle.
+    assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+    assert_eq!(finished.load(Ordering::SeqCst), 3);
+    assert_eq!(dropped_after.load(Ordering::SeqCst), 3);
+    assert_eq!(window.size_pixels(), (0, 0), "state is gone");
+    drop(window);
+}
+
+static FILTER_POS_CHANGING: AtomicUsize = AtomicUsize::new(0);
+
+fn counting_filter(_hwnd: HWND, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_WINDOWPOSCHANGING => {
+            FILTER_POS_CHANGING.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+        WM_APP_PROBE => Some(LRESULT(7)),
+        _ => None,
+    }
+}
+
+#[test]
+fn message_filter_runs_first_and_sees_reentrant_messages() {
+    let _guard = lock();
+    let mut options = WindowOptions::new("filter-test", 20_000, 20_000, 40.0, 30.0);
+    options.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    options.message_filter = Some(counting_filter);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let window = LayeredWindow::new(
+        options,
+        RawHandler {
+            seen: Arc::clone(&seen),
+        },
+    )
+    .unwrap();
+    let hwnd = window.hwnd();
+
+    // The filter answers before the handler's raw hook is consulted.
+    // SAFETY: synchronous message to the live window on this thread.
+    let result = unsafe { SendMessageW(hwnd, WM_APP_PROBE, None, None) };
+    assert_eq!(result, LRESULT(7));
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.0 == WM_APP_PROBE)
+    );
+
+    // A move made while the state is borrowed still reaches the filter.
+    FILTER_POS_CHANGING.store(0, Ordering::SeqCst);
+    let reentrant = ReentrantHandler {
+        paints: Arc::new(AtomicUsize::new(0)),
+        callback_finished: Arc::new(AtomicUsize::new(0)),
+        dropped_after_callback: Arc::new(AtomicUsize::new(0)),
+    };
+    let mut options = WindowOptions::new("filter-reentrant", 20_000, 20_000, 40.0, 30.0);
+    options.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    options.message_filter = Some(counting_filter);
+    let second = LayeredWindow::new(options, reentrant).unwrap();
+    let before = FILTER_POS_CHANGING.load(Ordering::SeqCst);
+    // SAFETY: as above.
+    unsafe { SendMessageW(second.hwnd(), WM_LBUTTONDOWN, None, Some(pack_xy(1, 1))) };
+    assert!(FILTER_POS_CHANGING.load(Ordering::SeqCst) > before);
+    drop(second);
+    drop(window);
 }

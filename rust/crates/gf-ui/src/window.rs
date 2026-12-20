@@ -7,9 +7,19 @@
 //! and the window manager passes clicks on fully transparent pixels through
 //! to whatever is behind.
 //!
-//! All methods must be called on the thread that created the window, and not
-//! from inside a [`WindowHandler`] callback.
+//! All methods must be called on the thread that created the window.
+//!
+//! Re-entrancy: handler callbacks run while the window's state is borrowed.
+//! If a callback makes a Win32 call that sends a message back to the same
+//! window synchronously (`SetWindowPos`, `ShowWindow`, `DestroyWindow`, a
+//! modal menu loop, ...), that nested message cannot reach the handler and
+//! gets default handling instead; a paint requested meanwhile is replayed
+//! when the callback returns, and a window destroyed from inside its own
+//! callback frees its state only after the callback has returned. Window
+//! procedure rules that must also apply to such nested messages belong in a
+//! [`MessageFilter`], which runs before the state is borrowed.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
@@ -58,6 +68,13 @@ pub enum MouseButton {
     X2,
 }
 
+/// A stateless window-procedure rule that runs before the window's state is
+/// borrowed, so it also sees messages sent re-entrantly from inside handler
+/// callbacks or from inside the filter itself. `Some(result)` ends the
+/// message; `None` continues with the handler hook and default handling (a
+/// filter may still edit structures pointed to by `lparam`, like `WINDOWPOS`).
+pub type MessageFilter = fn(HWND, u32, WPARAM, LPARAM) -> Option<LRESULT>;
+
 /// Options for creating a layered window. The size is in DIPs; the created
 /// window starts hidden and must be shown with [`LayeredWindow::show`] or
 /// [`LayeredWindow::show_no_activate`].
@@ -78,6 +95,8 @@ pub struct WindowOptions<'a> {
     /// Owner window passed to `CreateWindowExW` (also written by
     /// `SetWindowLongPtrW(GWLP_HWNDPARENT)` when changed later).
     pub owner: Option<HWND>,
+    /// Optional stateless window-procedure rule (see [`MessageFilter`]).
+    pub message_filter: Option<MessageFilter>,
 }
 
 impl<'a> WindowOptions<'a> {
@@ -92,6 +111,7 @@ impl<'a> WindowOptions<'a> {
             style: WS_POPUP,
             ex_style: WINDOW_EX_STYLE::default(),
             owner: None,
+            message_filter: None,
         }
     }
 }
@@ -366,6 +386,19 @@ impl Drop for Surface {
     }
 }
 
+/// What `GWLP_USERDATA` points to. Only shared references to it are ever
+/// created; the mutable part sits behind a `RefCell` so a re-entrant message
+/// cannot alias it.
+struct WindowCell {
+    filter: Option<MessageFilter>,
+    state: RefCell<WindowState>,
+    /// Set by `WM_NCDESTROY` while the state was borrowed: the borrower frees
+    /// the cell once its callback returns.
+    destroyed: Cell<bool>,
+    /// A `WM_PAINT` arrived while the state was borrowed.
+    repaint_pending: Cell<bool>,
+}
+
 struct WindowState {
     handler: Box<dyn WindowHandler>,
     surface: Option<Surface>,
@@ -457,22 +490,79 @@ fn client_dips(lparam: LPARAM, dpi: u32) -> (f32, f32) {
     )
 }
 
-fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
+fn window_cell(hwnd: HWND) -> *const WindowCell {
     // SAFETY: GWLP_USERDATA is set from WM_NCCREATE until WM_NCDESTROY on
-    // this window's own thread.
-    let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+    // this window's own thread; reading it has no other effect.
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowCell }
+}
+
+/// Runs `f` with the window's state. Returns `None` when the window has no
+/// state (not created yet or destroyed) or when the state is already
+/// borrowed by an outer call on the stack (a re-entrant message).
+fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
+    let pointer = window_cell(hwnd);
     if pointer.is_null() {
         return None;
     }
-    // SAFETY: the pointer is the live Box<WindowState> owned by the window.
-    // Callers never hold this reference across a Win32 call that can send
-    // messages synchronously back into `window_proc`.
-    Some(f(unsafe { &mut *pointer }))
+    // SAFETY: the pointer is the live Box<WindowCell> owned by the window;
+    // only shared references are created and all mutation goes through
+    // RefCell/Cell, so nested calls cannot alias a `&mut`.
+    let cell = unsafe { &*pointer };
+    let result = {
+        let mut state = cell.state.try_borrow_mut().ok()?;
+        f(&mut state)
+    };
+    if cell.destroyed.get() {
+        // SAFETY: WM_NCDESTROY ran inside `f`, cleared GWLP_USERDATA and
+        // left the free to this borrower; `cell` is not used afterwards.
+        drop(unsafe { Box::from_raw(pointer as *mut WindowCell) });
+        return Some(result);
+    }
+    if cell.repaint_pending.take() {
+        // SAFETY: replays a WM_PAINT that arrived while the state was
+        // borrowed; InvalidateRect only marks the update region.
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+    Some(result)
+}
+
+fn filter_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let pointer = window_cell(hwnd);
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: shared read of the live cell's immutable filter field.
+    let filter = unsafe { (*pointer).filter }?;
+    filter(hwnd, msg, wparam, lparam)
+}
+
+fn mark_repaint_pending(hwnd: HWND) {
+    let pointer = window_cell(hwnd);
+    if !pointer.is_null() {
+        // SAFETY: shared access to the live cell; the flag is a Cell.
+        unsafe { (*pointer).repaint_pending.set(true) };
+    }
+}
+
+/// Keeps the DIB the size of the client area even when a resize happened
+/// in a nested message that could not reach the state.
+fn sync_surface_to_client(hwnd: HWND, state: &mut WindowState) -> Result<()> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out pointer; GetClientRect sends no messages.
+    unsafe { GetClientRect(hwnd, &mut rect) }?;
+    let width = (rect.right - rect.left).max(0) as u32;
+    let height = (rect.bottom - rect.top).max(0) as u32;
+    state.resize(width, height)
 }
 
 fn render_and_update(hwnd: HWND) -> Result<()> {
-    let source = with_state(hwnd, WindowState::paint)
-        .ok_or_else(|| Error::new(E_FAIL, "window state is not available"))??;
+    let source = with_state(hwnd, |state| {
+        if state.ready {
+            sync_surface_to_client(hwnd, state)?;
+        }
+        state.paint()
+    })
+    .ok_or_else(|| Error::new(E_FAIL, "window state is not available"))??;
     match source {
         Some(source) => source.update(hwnd),
         None => Ok(()),
@@ -501,6 +591,11 @@ impl LayeredWindow {
     where
         H: WindowHandler + 'static,
     {
+        Self::new_boxed(options, Box::new(handler))
+    }
+
+    /// [`LayeredWindow::new`] for a handler that is already boxed.
+    pub fn new_boxed(options: WindowOptions<'_>, handler: Box<dyn WindowHandler>) -> Result<Self> {
         // SAFETY: asking for this executable's module needs no pointers.
         let module = unsafe { GetModuleHandleW(None) }?;
         let instance = HINSTANCE(module.0);
@@ -527,14 +622,19 @@ impl LayeredWindow {
             return Err(Error::from_thread());
         }
 
-        let state = Box::new(WindowState {
-            handler: Box::new(handler),
-            surface: None,
-            dpi: 96,
-            tracking_mouse_leave: false,
-            ready: false,
+        let cell = Box::new(WindowCell {
+            filter: options.message_filter,
+            state: RefCell::new(WindowState {
+                handler,
+                surface: None,
+                dpi: 96,
+                tracking_mouse_leave: false,
+                ready: false,
+            }),
+            destroyed: Cell::new(false),
+            repaint_pending: Cell::new(false),
         });
-        let state_ptr = Box::into_raw(state);
+        let state_ptr = Box::into_raw(cell);
         let title = wide_null(options.title);
         // SAFETY: the class is registered for `instance`; `title` is
         // null-terminated for the call; `state_ptr` is handed to WM_NCCREATE
@@ -775,23 +875,42 @@ unsafe extern "system" fn window_proc(
         // SAFETY: for WM_NCCREATE, lParam points to the CREATESTRUCTW of this
         // CreateWindowExW call, whose lpCreateParams is our state box.
         let create = unsafe { &*(lparam.0 as usize as *const CREATESTRUCTW) };
-        // SAFETY: store the state pointer for the lifetime of the window.
-        let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
         // SAFETY: default non-client creation processing.
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        if result.0 != 0 {
+            // Adopt the cell only when creation continues: if WM_NCCREATE
+            // fails, `LayeredWindow::new` still owns it and frees it.
+            // SAFETY: store the cell pointer for the lifetime of the window.
+            let _ =
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
+        }
+        return result;
     }
     if msg == WM_NCDESTROY {
-        // SAFETY: GWLP_USERDATA holds the Box<WindowState> pointer stored at
-        // WM_NCCREATE; clear it and free the box exactly once.
-        let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+        let pointer = window_cell(hwnd) as *mut WindowCell;
         if !pointer.is_null() {
             // SAFETY: clear before freeing so no later proc touches it.
             let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
-            // SAFETY: the pointer came from Box::into_raw in LayeredWindow::new.
-            drop(unsafe { Box::from_raw(pointer) });
+            // SAFETY: shared access to the live cell to see whether a handler
+            // callback further up the stack still borrows the state.
+            let busy = unsafe { (*pointer).state.try_borrow_mut().is_err() };
+            if busy {
+                // SAFETY: as above; the borrower frees the cell when its
+                // callback returns (see `with_state`).
+                unsafe { (*pointer).destroyed.set(true) };
+            } else {
+                // SAFETY: the pointer came from Box::into_raw in
+                // LayeredWindow::new and nothing borrows it.
+                drop(unsafe { Box::from_raw(pointer) });
+            }
         }
         // SAFETY: default non-client destroy processing after state cleanup.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    // The stateless filter sees every message, including re-entrant ones.
+    if let Some(result) = filter_message(hwnd, msg, wparam, lparam) {
+        return result;
     }
 
     // The handler's raw hook runs before this module's own message handling.
@@ -816,9 +935,13 @@ unsafe extern "system" fn window_proc(
                 let _ = BeginPaint(hwnd, &mut paint);
                 let _ = EndPaint(hwnd, &paint);
             }
-            let ready = with_state(hwnd, |state| state.ready).unwrap_or(false);
-            if ready {
-                let _ = render_and_update(hwnd);
+            match with_state(hwnd, |state| state.ready) {
+                Some(true) => {
+                    let _ = render_and_update(hwnd);
+                }
+                Some(false) => {}
+                // A handler callback is running: paint once it returns.
+                None => mark_repaint_pending(hwnd),
             }
             LRESULT(0)
         }
