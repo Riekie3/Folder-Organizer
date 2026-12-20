@@ -1,5 +1,6 @@
-//! WPF path mini-language parser, Direct2D geometry builder, and folder glyph
-//! paths ported from `Themes/FolderGlyphs.xaml`.
+//! WPF path mini-language parser, Direct2D geometry builder, and vector path
+//! tables ported from `Themes/FolderGlyphs.xaml`, `Themes/Icons.xaml`, and
+//! `UI/FolderPopup.xaml`.
 
 use std::fmt;
 
@@ -558,6 +559,63 @@ pub mod folder_glyphs {
     }
 }
 
+/// Line icons on a 24-unit grid (stroke 1.6, round caps/joins, no fill),
+/// ported verbatim from `src/GlassFolders.App/Themes/Icons.xaml`, plus the
+/// 30-unit expand/collapse icons from `src/GlassFolders.App/UI/FolderPopup.xaml`.
+pub mod icons {
+    /// Coordinate grid width/height of the `Icons.xaml` line icons.
+    pub const GRID_SIZE: f32 = 24.0;
+    /// Default stroke width from `Icons.xaml` ("Drawn with a 1.6 stroke, no fill").
+    pub const STROKE_WIDTH: f32 = 1.6;
+    /// Coordinate grid width/height of `EXPAND` and `COLLAPSE` from `FolderPopup.xaml`.
+    pub const POPUP_GRID_SIZE: f32 = 30.0;
+    /// Default stroke width for `FolderPopup.xaml` header icons.
+    pub const POPUP_STROKE_WIDTH: f32 = 2.0;
+
+    pub const GENERAL: &str = "M4,8 L20,8 M4,16 L20,16 M9,5 A3,3 0 1 0 9,11 A3,3 0 1 0 9,5 M15,13 A3,3 0 1 0 15,19 A3,3 0 1 0 15,13";
+    pub const APPEARANCE: &str = "M12,3 A9,9 0 1 0 12,21 A9,9 0 1 0 12,3 M12,3 L12,21 M12,7 L16,7 M12,12 L18,12 M12,17 L16,17";
+    pub const LAYOUT: &str = "M3,5 L21,5 L21,16 L3,16 Z M8,20 L16,20 M12,16 L12,20";
+    pub const ANIMATION: &str = "M11,3 L12.9,9.1 L19,11 L12.9,12.9 L11,19 L9.1,12.9 L3,11 L9.1,9.1 Z M19,15 L19,21 M16,18 L22,18";
+    pub const RECOVERY: &str = "M20,12 A8,8 0 1 1 17.7,6.3 M20,4 L20,9 L15,9";
+    pub const BACKUP: &str = "M3,5 L21,5 L21,9 L3,9 Z M5,9 L5,19 L19,19 L19,9 M10,13.5 L14,13.5";
+    pub const ABOUT: &str =
+        "M12,3 A9,9 0 1 0 12,21 A9,9 0 1 0 12,3 M12,11 L12,16.5 M12,7.6 L12,7.7";
+    pub const GLOBE: &str = "M12,3 A9,9 0 1 0 12,21 A9,9 0 1 0 12,3 M3,12 L21,12 M12,3 C8,7 8,17 12,21 M12,3 C16,7 16,17 12,21";
+    pub const CLOSE: &str = "M5,5 L19,19 M19,5 L5,19";
+    pub const PLUS: &str = "M12,5 L12,19 M5,12 L19,12";
+    pub const CHECK: &str = "M4,12.5 L9.5,18 L20,6.5";
+    pub const WARNING: &str = "M12,3.5 L21.5,20 L2.5,20 Z M12,10 L12,14.5 M12,17.2 L12,17.3";
+    pub const QUESTION: &str = "M12,3 A9,9 0 1 0 12,21 A9,9 0 1 0 12,3 M9.3,9.5 C9.3,6.7 14.7,6.7 14.7,9.7 C14.7,12 12,12 12,14.5 M12,17.2 L12,17.3";
+    pub const ERROR: &str = "M12,3 A9,9 0 1 0 12,21 A9,9 0 1 0 12,3 M9,9 L15,15 M15,9 L9,15";
+
+    // From `UI/FolderPopup.xaml` (30-unit grid, stroke 2.0).
+    pub const EXPAND: &str = "M3,27 L27,3 M15,3 L27,3 L27,15 M3,15 L3,27 L15,27";
+    pub const COLLAPSE: &str = "M27,3 L17,13 M17,4 L17,13 L26,13 M3,27 L13,17 M4,17 L13,17 L13,26";
+
+    /// Looks up an icon path by its XAML resource key (`"IconGeneral"`, etc.).
+    pub fn by_key(key: &str) -> Option<&'static str> {
+        match key {
+            "IconGeneral" => Some(GENERAL),
+            "IconAppearance" => Some(APPEARANCE),
+            "IconLayout" => Some(LAYOUT),
+            "IconAnimation" => Some(ANIMATION),
+            "IconRecovery" => Some(RECOVERY),
+            "IconBackup" => Some(BACKUP),
+            "IconAbout" => Some(ABOUT),
+            "IconGlobe" => Some(GLOBE),
+            "IconClose" => Some(CLOSE),
+            "IconPlus" => Some(PLUS),
+            "IconCheck" => Some(CHECK),
+            "IconWarning" => Some(WARNING),
+            "IconQuestion" => Some(QUESTION),
+            "IconError" => Some(ERROR),
+            "IconExpand" => Some(EXPAND),
+            "IconCollapse" => Some(COLLAPSE),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,5 +720,82 @@ mod tests {
         assert!(PathData::parse("M0,0 X 1,2").is_err());
         assert!(PathData::parse("M0,0 A5,5 0 2 1 10,10").is_err());
         assert!(PathData::parse("M0").is_err());
+    }
+
+    fn extract_xaml_geometries(rel_path: &str) -> std::collections::BTreeMap<String, String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..");
+        let text = std::fs::read_to_string(root.join(rel_path))
+            .unwrap_or_else(|e| panic!("failed to read {rel_path}: {e}"));
+        let mut map = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(after_key) = trimmed.split("<Geometry x:Key=\"").nth(1)
+                && let Some((key, rest)) = after_key.split_once("\">")
+                && let Some((value, _)) = rest.split_once("</Geometry>")
+            {
+                map.insert(key.to_owned(), value.to_owned());
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn icons_and_folder_glyphs_match_xaml_verbatim_and_build_d2d_geometries() {
+        let icons_xaml = extract_xaml_geometries("src/GlassFolders.App/Themes/Icons.xaml");
+        assert_eq!(icons_xaml.len(), 14);
+        let popup_xaml = extract_xaml_geometries("src/GlassFolders.App/UI/FolderPopup.xaml");
+        assert_eq!(popup_xaml.len(), 2);
+        let glyphs_xaml = extract_xaml_geometries("src/GlassFolders.App/Themes/FolderGlyphs.xaml");
+        assert_eq!(glyphs_xaml.len(), 8);
+
+        let mut surface = crate::graphics::OffscreenSurface::new(32, 32).unwrap();
+
+        for (key, xaml_data) in icons_xaml.iter().chain(popup_xaml.iter()) {
+            let rust_data = icons::by_key(key)
+                .unwrap_or_else(|| panic!("missing icon key '{key}' in geometry::icons"));
+            assert_eq!(rust_data, xaml_data, "path mismatch for '{key}'");
+            let parsed = PathData::parse(rust_data)
+                .unwrap_or_else(|e| panic!("failed to parse '{key}': {e}"));
+            assert!(!parsed.commands().is_empty(), "empty commands for '{key}'");
+            let grid = if key == "IconExpand" || key == "IconCollapse" {
+                icons::POPUP_GRID_SIZE
+            } else {
+                icons::GRID_SIZE
+            };
+            surface
+                .paint(96, |canvas| {
+                    canvas.draw_line_icon(
+                        rust_data,
+                        crate::graphics::Rect::from_xywh(4.0, 4.0, 24.0, 24.0),
+                        grid,
+                        icons::STROKE_WIDTH,
+                        crate::graphics::Color::WHITE,
+                    );
+                })
+                .unwrap();
+            let lit = surface
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .count();
+            assert!(lit > 0, "icon '{key}' rendered no visible pixels");
+        }
+
+        for (key, xaml_data) in &glyphs_xaml {
+            let short = key
+                .strip_prefix("Glyph")
+                .unwrap_or_else(|| panic!("unexpected glyph key '{key}'"));
+            let rust_data = folder_glyphs::by_name(short)
+                .unwrap_or_else(|| panic!("missing folder glyph '{short}'"));
+            assert_eq!(rust_data, xaml_data, "path mismatch for '{key}'");
+            let parsed = PathData::parse(rust_data)
+                .unwrap_or_else(|e| panic!("failed to parse '{key}': {e}"));
+            assert!(!parsed.commands().is_empty(), "empty commands for '{key}'");
+        }
     }
 }

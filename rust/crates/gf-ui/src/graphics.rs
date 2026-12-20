@@ -537,6 +537,41 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Strokes a WPF path string defined on a `grid_size × grid_size` coordinate
+    /// grid (such as [`crate::geometry::icons`]) uniformly scaled to fit inside
+    /// `bounds` with round caps and joins.
+    pub fn draw_line_icon(
+        &mut self,
+        path_str: &str,
+        bounds: Rect,
+        grid_size: f32,
+        stroke_width: f32,
+        color: Color,
+    ) {
+        if grid_size <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        let Ok(path) = PathData::parse(path_str) else {
+            return;
+        };
+        let scale = (bounds.width() / grid_size).min(bounds.height() / grid_size);
+        let dx = bounds.left + (bounds.width() - grid_size * scale) * 0.5;
+        let dy = bounds.top + (bounds.height() - grid_size * scale) * 0.5;
+        let transform = Transform2D::scale(scale, scale).then(Transform2D::translate(dx, dy));
+        // WPF's `Path` with `Stretch="Uniform"` scales the geometry while keeping
+        // `StrokeThickness` in destination DIPs; dividing by `scale` preserves
+        // the exact DIP stroke width under the uniform transform.
+        let scaled_stroke = if scale > 0.0 {
+            stroke_width / scale
+        } else {
+            stroke_width
+        };
+        let brush = Brush::Solid(color);
+        self.with_transform(transform, |canvas| {
+            canvas.stroke_path(&path, &brush, scaled_stroke, true);
+        });
+    }
+
     /// Draws DirectWrite text inside `bounds` with optional wrapping, alignment,
     /// ellipsis trimming, and drop shadow.
     pub fn draw_text(&mut self, text: &str, bounds: Rect, style: &TextStyle) {
