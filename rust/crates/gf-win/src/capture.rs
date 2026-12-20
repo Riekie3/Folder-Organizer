@@ -20,9 +20,10 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegG
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW,
 };
-use windows::core::w;
+use windows::core::{BOOL, w};
 
 /// Captures `area` in physical screen coordinates and passes the top-down BGRA
 /// pixels `(pixels, width, height, stride)` to `read`.
@@ -174,6 +175,28 @@ pub fn is_high_contrast() -> bool {
     }
 }
 
+/// True when Windows' "Animation effects" (client-area animations) setting is on.
+/// Matches WPF `SystemParameters.ClientAreaAnimation`: defaults to `true` if
+/// `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)` fails.
+pub fn is_client_area_animation_enabled() -> bool {
+    let mut enabled = BOOL::from(true);
+    // SAFETY: `enabled` is a valid BOOL out buffer for SPI_GETCLIENTAREAANIMATION.
+    if unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+    {
+        enabled.as_bool()
+    } else {
+        true
+    }
+}
+
 /// True when Windows' "Choose your mode" for apps is set to Light
 /// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`).
 /// Matches `AppearanceService.WindowsAppsUseLightTheme`: returns `false` (Dark)
@@ -310,6 +333,7 @@ mod tests {
         let _ = is_high_contrast();
         let _ = is_transparency_enabled();
         let _ = apps_use_light_theme();
+        let _ = is_client_area_animation_enabled();
     }
 
     #[test]
