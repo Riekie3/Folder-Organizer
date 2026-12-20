@@ -884,4 +884,58 @@ mod tests {
         send_message(window2.hwnd(), WM_LBUTTONUP, WPARAM(0), pack_xy(cx, cy));
         assert_eq!(closes2.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn clicking_an_item_records_launch_with_fake_launcher_and_closes_popup() {
+        use std::sync::Mutex;
+
+        use gf_core::launch::{FakeLauncher, launch_item};
+
+        let work = work_folder();
+        let work_area = RectInt::new(0, 0, 1920, 1040);
+        let anchor = RectInt::new(120, 120, 146, 126);
+        let geom =
+            PopupGeometry::compute(work.items.len(), PopupGrid::DEFAULT, anchor, work_area, 1.0);
+
+        let closes = Arc::new(AtomicUsize::new(0));
+        let fake = Arc::new(Mutex::new(FakeLauncher::new()));
+        let closes_cb = Arc::clone(&closes);
+        let fake_cb = Arc::clone(&fake);
+
+        let popup = FolderPopup::new(work.clone(), geom, GlassAppearance::default(), None)
+            .with_callbacks(
+                move || {
+                    closes_cb.fetch_add(1, Ordering::SeqCst);
+                },
+                move |item| {
+                    let mut launcher = fake_cb.lock().unwrap();
+                    launch_item(&mut *launcher, &item);
+                },
+            );
+
+        let mut opts = WindowOptions::new(
+            "popup-launch-test",
+            20_000,
+            20_000,
+            geom.window_width_dips,
+            geom.window_height_dips,
+        );
+        opts.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = LayeredWindow::new(opts, popup).unwrap();
+        let scale = window.dpi() as f32 / 96.0;
+
+        // Click the first item cell ("File Explorer").
+        let cell = geom.item_cell_design_rect(0);
+        let ix = ((geom.card_dips.left + (cell.left + cell.right) * 0.5 * geom.fit_scale) * scale)
+            .round() as i32;
+        let iy = ((geom.card_dips.top + (cell.top + cell.bottom) * 0.5 * geom.fit_scale) * scale)
+            .round() as i32;
+        send_message(window.hwnd(), WM_LBUTTONDOWN, WPARAM(0), pack_xy(ix, iy));
+        send_message(window.hwnd(), WM_LBUTTONUP, WPARAM(0), pack_xy(ix, iy));
+
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        let recorded = fake.lock().unwrap();
+        assert_eq!(recorded.requests().len(), 1);
+        assert_eq!(recorded.requests()[0].file_name, "explorer.exe");
+    }
 }

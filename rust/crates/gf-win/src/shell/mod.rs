@@ -2,3 +2,4 @@
 //! shortcut resolution, wallpaper, and desktop icon grid.
 
 pub mod image;
+pub mod launch;

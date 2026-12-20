@@ -38,6 +38,7 @@ use gf_win::desktop::primary_work_area;
 use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, post_message, run_message_loop_with,
 };
+use gf_win::shell::launch::ShellLauncher;
 use icon_cache::{IconCacheService, LoadedItemIcon};
 use popup::FolderPopup;
 use tile::{FALLBACK_CELL_HEIGHT_DIP, FALLBACK_CELL_WIDTH_DIP, FolderTile};
@@ -144,8 +145,7 @@ fn run_ui(paths: &AppPaths, log: &DiagnosticService) -> Result<u8, String> {
                     let _ = post_message(close_hwnd, WM_APP_POPUP_CLOSE, WPARAM(0), LPARAM(0));
                 },
                 |item| {
-                    // Launch wiring lands in R2.9; popup already closes itself.
-                    let _ = item;
+                    ShellLauncher::launch_item(&item);
                 },
             ) {
                 Ok(popup_window) => {
