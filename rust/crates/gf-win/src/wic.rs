@@ -1,0 +1,224 @@
+//! Windows Imaging Component (WIC) PNG/image decoding and PNG encoding.
+//!
+//! Used by the icon disk cache (`IconCacheService`, R2.8) and synthetic sample
+//! rendering (`--render-samples`, R2.10), avoiding any third-party image crate
+//! per section 4.1 of the plan.
+
+use std::path::Path;
+use std::ptr;
+
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::StructuredStorage::IPropertyBag2;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::core::{Interface, PCWSTR, Result};
+
+/// Decoded image in top-down 32-bit premultiplied BGRA format.
+#[derive(Clone, Debug)]
+pub struct DecodedImage {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn create_factory() -> Result<IWICImagingFactory> {
+    // SAFETY: creates the standard in-process WIC imaging factory; caller holds COM.
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+}
+
+fn wide_null(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Decodes an image file (PNG, ICO, JPG, BMP, GIF, TIFF) into top-down 32-bit
+/// premultiplied BGRA. When `target_width` is `Some(w)` and differs from the
+/// decoded width, scales uniformly preserving aspect ratio.
+pub fn decode_image_pbgra(path: &Path, target_width: Option<u32>) -> Result<DecodedImage> {
+    let factory = create_factory()?;
+    let wide = wide_null(path);
+    // SAFETY: `wide` is null-terminated; loads metadata immediately so the file closes cleanly.
+    let decoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+    }?;
+    // SAFETY: frame 0 always exists on valid decoded images.
+    let frame = unsafe { decoder.GetFrame(0) }?;
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    // SAFETY: out pointers live on this stack.
+    unsafe { frame.GetSize(&mut src_w, &mut src_h) }?;
+
+    let mut out_w = src_w.max(1);
+    let mut out_h = src_h.max(1);
+    let source: IWICBitmapSource = if let Some(req_w) = target_width
+        && req_w > 0
+        && req_w != src_w
+        && src_w > 0
+        && src_h > 0
+    {
+        out_w = req_w;
+        out_h = ((f64::from(src_h) * f64::from(req_w) / f64::from(src_w))
+            .round()
+            .max(1.0)) as u32;
+        // SAFETY: creates a WIC scaler backed by `frame`.
+        let scaler = unsafe { factory.CreateBitmapScaler() }?;
+        // SAFETY: configures Fant resampling to `(out_w, out_h)`.
+        unsafe { scaler.Initialize(&frame, out_w, out_h, WICBitmapInterpolationModeFant) }?;
+        scaler.cast()?
+    } else {
+        frame.cast()?
+    };
+
+    // SAFETY: converts any WIC pixel format to 32-bit premultiplied BGRA.
+    let converter = unsafe { factory.CreateFormatConverter() }?;
+    // SAFETY: `source` stays alive while `converter` reads from it.
+    unsafe {
+        converter.Initialize(
+            &source,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+    }
+
+    let stride = out_w.checked_mul(4).unwrap_or(0);
+    let mut pixels = vec![0u8; (stride as usize).saturating_mul(out_h as usize)];
+    // SAFETY: `pixels` holds `stride * out_h` writable bytes.
+    unsafe { converter.CopyPixels(ptr::null(), stride, &mut pixels) }?;
+    Ok(DecodedImage {
+        pixels,
+        width: out_w,
+        height: out_h,
+    })
+}
+
+/// Encodes a top-down 32-bit premultiplied BGRA buffer to a PNG file at `path`.
+pub fn encode_png_pbgra(path: &Path, pixels: &[u8], width: u32, height: u32) -> Result<()> {
+    let factory = create_factory()?;
+    // SAFETY: creates a file-backed WIC stream for writing.
+    let stream = unsafe { factory.CreateStream() }?;
+    let wide = wide_null(path);
+    // SAFETY: `wide` is null-terminated; opens/truncates for writing.
+    unsafe { stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0) }?;
+
+    // SAFETY: creates the standard PNG encoder.
+    let encoder = unsafe { factory.CreateEncoder(&GUID_ContainerFormatPng, ptr::null()) }?;
+    // SAFETY: binds encoder to the file stream.
+    unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }?;
+
+    let mut frame: Option<IWICBitmapFrameEncode> = None;
+    let mut props: Option<IPropertyBag2> = None;
+    // SAFETY: out pointers live on this stack.
+    unsafe { encoder.CreateNewFrame(&mut frame, &mut props) }?;
+    let frame = frame.ok_or_else(windows::core::Error::from_thread)?;
+
+    // WIC's PNG encoder only writes straight-alpha formats (32bppBGRA);
+    // un-premultiply so semi-transparent pixels round-trip without darkening.
+    let straight = unpremultiply_bgra(pixels);
+
+    // SAFETY: configures frame dimensions and straight BGRA input format.
+    unsafe {
+        frame.Initialize(props.as_ref())?;
+        frame.SetSize(width, height)?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt)?;
+        let stride = width * 4;
+        frame.WritePixels(height, stride, &straight)?;
+        frame.Commit()?;
+        encoder.Commit()?;
+    }
+    Ok(())
+}
+
+/// Converts top-down premultiplied BGRA pixels into straight BGRA for PNG encoding.
+fn unpremultiply_bgra(pixels: &[u8]) -> Vec<u8> {
+    let mut out = pixels.to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            let half = a / 2;
+            px[0] = ((u32::from(px[0]) * 255 + half) / a).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * 255 + half) / a).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * 255 + half) / a).min(255) as u8;
+        }
+    }
+    out
+}
+
+/// Converts top-down straight BGRA pixels in place to premultiplied BGRA.
+pub fn premultiply_bgra_in_place(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+            px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+            px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::com::ComApartment;
+
+    #[test]
+    fn png_encode_decode_round_trip_and_scale() {
+        let _com = ComApartment::init_apartment().expect("init STA");
+        let w = 16u32;
+        let h = 16u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            // Premultiplied semi-transparent blue: B=128, G=64, R=32, A=128.
+            px[0] = 128;
+            px[1] = 64;
+            px[2] = 32;
+            px[3] = 128;
+        }
+
+        let path = std::env::temp_dir().join(format!("gf-wic-test-{}.png", std::process::id()));
+        encode_png_pbgra(&path, &pixels, w, h).expect("encode PNG");
+
+        let decoded = decode_image_pbgra(&path, None).expect("decode PNG");
+        assert_eq!((decoded.width, decoded.height), (w, h));
+        let first = &decoded.pixels[0..4];
+        assert_eq!(first[3], 128);
+        assert!(i32::from(first[0]).abs_diff(128) <= 2);
+        assert!(i32::from(first[1]).abs_diff(64) <= 2);
+        assert!(i32::from(first[2]).abs_diff(32) <= 2);
+
+        let scaled = decode_image_pbgra(&path, Some(8)).expect("decode scaled PNG");
+        assert_eq!((scaled.width, scaled.height), (8, 8));
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
