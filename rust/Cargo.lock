@@ -214,6 +214,9 @@ dependencies = [
 [[package]]
 name = "gf-ui"
 version = "0.1.0"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "gf-win"
