@@ -4,17 +4,23 @@
 //! premultiplied BGRA DIB section through an `ID2D1DCRenderTarget`, so the
 //! result can be handed straight to `UpdateLayeredWindow` with `ULW_ALPHA`.
 
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_MITER,
+    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1SolidColorBrush,
     ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
@@ -568,6 +574,124 @@ impl<'a> Canvas<'a> {
         let rounded = rounded_rect(rect, radius);
         // SAFETY: `rounded` lives for the call and `brush` is a live solid brush.
         unsafe { self.target.FillRoundedRectangle(&rounded, &brush) };
+    }
+
+    /// Fills a rounded rectangle using a solid or linear-gradient brush.
+    pub fn fill_rounded_rect_brush(&mut self, rect: Rect, radius: f32, brush: &Brush<'_>) {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        if let Brush::Solid(color) = brush
+            && color.a <= 0.0
+        {
+            return;
+        }
+        if let Brush::LinearGradient { stops, .. } = brush
+            && stops.is_empty()
+        {
+            return;
+        }
+        let Ok(d2d_brush) = self.create_brush(brush) else {
+            return;
+        };
+        let rounded = rounded_rect(rect, radius);
+        // SAFETY: `rounded` and `d2d_brush` live for the call.
+        unsafe { self.target.FillRoundedRectangle(&rounded, &d2d_brush) };
+    }
+
+    /// Draws an in-memory premultiplied BGRA bitmap into `dst` (optionally
+    /// sampling only `src` in bitmap pixels) with bilinear interpolation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bgra_bitmap(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        dst: Rect,
+        src: Option<Rect>,
+        opacity: f32,
+    ) {
+        if width == 0 || height == 0 || opacity <= 0.0 || dst.width() <= 0.0 || dst.height() <= 0.0
+        {
+            return;
+        }
+        let needed = (stride as usize).saturating_mul(height as usize);
+        if pixels.len() < needed {
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width, height };
+        // SAFETY: `pixels` holds at least `stride * height` readable bytes;
+        // CreateBitmap copies the pixel data before returning.
+        let Ok(bitmap) = (unsafe {
+            self.target
+                .CreateBitmap(size, Some(pixels.as_ptr() as *const c_void), stride, &props)
+        }) else {
+            return;
+        };
+        let dst_d2d = dst.to_d2d();
+        let src_d2d = src.map(Rect::to_d2d);
+        // SAFETY: `bitmap`, `dst_d2d`, and optional `src_d2d` live for the call.
+        unsafe {
+            self.target.DrawBitmap(
+                &bitmap,
+                Some(&dst_d2d),
+                opacity.clamp(0.0, 1.0),
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                src_d2d.as_ref().map(|r| r as *const D2D_RECT_F),
+            );
+        }
+    }
+
+    /// Clips drawing inside `draw` to a rounded rectangle using an anti-aliased
+    /// Direct2D layer mask.
+    pub fn with_rounded_clip(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        draw: impl FnOnce(&mut Canvas<'_>),
+    ) {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let rounded = rounded_rect(rect, radius);
+        // SAFETY: `rounded` lives for the call on this UI thread's factory.
+        let Ok(rounded_geom) = (unsafe { self.factory.CreateRoundedRectangleGeometry(&rounded) })
+        else {
+            return;
+        };
+        let Ok(mask): Result<ID2D1Geometry> = rounded_geom.cast() else {
+            return;
+        };
+        // SAFETY: creates a layer sized automatically to the render target.
+        let Ok(layer) = (unsafe { self.target.CreateLayer(None) }) else {
+            return;
+        };
+        let mut params = D2D1_LAYER_PARAMETERS {
+            contentBounds: rect.to_d2d(),
+            geometricMask: ManuallyDrop::new(Some(mask)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Transform2D::IDENTITY.to_d2d(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        // SAFETY: pushes a balanced layer paired with PopLayer below; the
+        // ManuallyDrop COM pointer is dropped after PopLayer finishes.
+        unsafe { self.target.PushLayer(&params, &layer) };
+        draw(self);
+        // SAFETY: balances PushLayer above.
+        unsafe { self.target.PopLayer() };
+        // SAFETY: `params.geometricMask` is no longer referenced by Direct2D.
+        unsafe { ManuallyDrop::drop(&mut params.geometricMask) };
     }
 
     /// Draws the outline of a rounded rectangle with the given stroke width.
