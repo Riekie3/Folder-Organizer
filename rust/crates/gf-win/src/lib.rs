@@ -4,9 +4,11 @@
 //! `gf-ui`; each block carries a `// SAFETY:` comment.
 
 pub mod capture;
+pub mod clipboard;
 pub mod clock;
 pub mod com;
 pub mod desktop;
+pub mod ime;
 pub mod message_window;
 pub mod shell;
 pub mod wic;

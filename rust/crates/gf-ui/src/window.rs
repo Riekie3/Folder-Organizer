@@ -241,6 +241,14 @@ impl WindowContext {
         // SAFETY: `self.hwnd` is live; safe even if the timer is not active.
         let _ = unsafe { KillTimer(Some(self.hwnd), id) };
     }
+
+    /// Positions the Win32 IME candidate window at `(x_dips, y_dips)` in client DIPs.
+    pub fn set_ime_caret_pos(&self, x_dips: f32, y_dips: f32) {
+        let scale = self.dpi.max(1) as f32 / 96.0;
+        let x_px = (x_dips * scale).round() as i32;
+        let y_px = (y_dips * scale).round() as i32;
+        gf_win::ime::set_composition_pos(self.hwnd, x_px, y_px);
+    }
 }
 
 /// Receives painting, DPI and mouse events from a [`LayeredWindow`].
