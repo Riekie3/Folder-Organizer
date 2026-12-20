@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::{Interface, Result};
 
 use crate::geometry::PathData;
-use crate::text::{self, OutlinedTextStyle, TextStyle};
+use crate::text::{self, OutlinedTextStyle, TextLayout, TextStyle};
 
 /// A straight-alpha RGBA colour in the range `0.0..=1.0`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -584,6 +584,25 @@ impl<'a> Canvas<'a> {
             bounds.width(),
             bounds.height(),
             style,
+        );
+    }
+
+    /// Draws a pre-built [`TextLayout`] at `(origin_x, origin_y)` DIPs.
+    pub fn draw_text_layout(
+        &mut self,
+        layout: &TextLayout,
+        origin_x: f32,
+        origin_y: f32,
+        color: Color,
+        shadow_opacity: f32,
+    ) {
+        let _ = text::draw_existing_layout(
+            self.target,
+            layout.raw(),
+            origin_x,
+            origin_y,
+            color,
+            shadow_opacity,
         );
     }
 

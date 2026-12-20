@@ -564,17 +564,9 @@ impl PopupContentView<'_> {
 
         let title_left = 37.0 + 68.0 + 27.0;
         let title_right = close_rect.left - 16.0;
-        let title_style = TextStyle {
-            font_size: 33.5,
-            semi_bold: true,
-            display_font: true,
-            color: Color::WHITE,
-            align: TextAlign::Left,
-            vertical_center: true,
-            wrap: false,
-            line_height: None,
-            shadow_opacity: 0.6,
-        };
+        let title_style = TextStyle::display(33.5, Color::WHITE)
+            .with_vertical_center(true)
+            .with_shadow_opacity(0.6);
         canvas.draw_text(
             &self.folder.name,
             Rect::new(title_left, 5.0, title_right, header_h),
@@ -596,28 +588,14 @@ impl PopupContentView<'_> {
         if count == 0 {
             let grid_top = (PopupMetrics::HEADER_HEIGHT + PopupMetrics::GRID_TOP_GAP) as f32;
             let grid_h = self.geometry.visible_rows as f32 * PopupMetrics::CELL_HEIGHT as f32;
-            let title_style = TextStyle {
-                font_size: 22.0,
-                semi_bold: true,
-                display_font: false,
-                color: Color::WHITE,
-                align: TextAlign::Center,
-                vertical_center: false,
-                wrap: false,
-                line_height: None,
-                shadow_opacity: 0.6,
-            };
-            let body_style = TextStyle {
-                font_size: 16.0,
-                semi_bold: false,
-                display_font: false,
-                color: Color::WHITE,
-                align: TextAlign::Center,
-                vertical_center: false,
-                wrap: true,
-                line_height: None,
-                shadow_opacity: 0.6,
-            };
+            let title_style = TextStyle::body(22.0, Color::WHITE)
+                .with_semi_bold(true)
+                .with_align(TextAlign::Center)
+                .with_shadow_opacity(0.6);
+            let body_style = TextStyle::body(16.0, Color::WHITE)
+                .with_align(TextAlign::Center)
+                .with_wrap(true)
+                .with_shadow_opacity(0.6);
             let center_y = grid_top + (grid_h - 60.0) / 2.0;
             canvas.draw_text(
                 "This folder is empty",
@@ -639,17 +617,11 @@ impl PopupContentView<'_> {
 
         let icon_size = self.appearance.icon_size as f32;
         let low_res_size = self.appearance.low_resolution_icon_size as f32;
-        let label_style = TextStyle {
-            font_size: 20.0,
-            semi_bold: false,
-            display_font: false,
-            color: Color::WHITE,
-            align: TextAlign::Center,
-            vertical_center: false,
-            wrap: true,
-            line_height: Some(LABEL_LINE_HEIGHT),
-            shadow_opacity: 0.55,
-        };
+        let label_style = TextStyle::body(20.0, Color::WHITE)
+            .with_align(TextAlign::Center)
+            .with_wrap(true)
+            .with_line_height(Some(LABEL_LINE_HEIGHT))
+            .with_shadow_opacity(0.55);
 
         for idx in 0..count {
             let item = &self.folder.items[idx];
