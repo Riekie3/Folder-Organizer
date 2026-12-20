@@ -267,6 +267,8 @@ struct Surface {
     bitmap: HBITMAP,
     old_bitmap: HGDIOBJ,
     bits: *mut u8,
+    factory: Option<windows::Win32::Graphics::Direct2D::ID2D1Factory>,
+    dwrite: Option<windows::Win32::Graphics::DirectWrite::IDWriteFactory>,
     target: Option<windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget>,
 }
 
@@ -295,20 +297,28 @@ impl Surface {
             bitmap,
             old_bitmap,
             bits,
+            factory: None,
+            dwrite: None,
             target: None,
         };
-        let target = create_dc_render_target()?;
+        let (factory, dwrite, target) = create_dc_render_target()?;
         bind_render_target(&target, surface.memory_dc, width, height)?;
+        surface.factory = Some(factory);
+        surface.dwrite = Some(dwrite);
         surface.target = Some(target);
         Ok(surface)
     }
 
     fn draw(&mut self, dpi: u32, paint: impl FnOnce(&mut Canvas<'_>)) -> Result<()> {
-        let Some(target) = self.target.as_ref() else {
+        let (Some(factory), Some(dwrite), Some(target)) = (
+            self.factory.as_ref(),
+            self.dwrite.as_ref(),
+            self.target.as_ref(),
+        ) else {
             return Err(Error::new(E_FAIL, "surface has no render target"));
         };
         begin_draw(target, dpi)?;
-        let mut canvas = Canvas::new(target, self.width, self.height, dpi);
+        let mut canvas = Canvas::new(factory, dwrite, target, self.width, self.height, dpi);
         paint(&mut canvas);
         end_draw(target)
     }
@@ -376,6 +386,8 @@ impl Drop for Surface {
     fn drop(&mut self) {
         // Release the Direct2D target before its bound DC goes away.
         self.target = None;
+        self.dwrite = None;
+        self.factory = None;
         // SAFETY: `old_bitmap` was the bitmap selected out of `memory_dc`
         // when this surface was created; restoring it deselects our DIB.
         let _ = unsafe { SelectObject(self.memory_dc, self.old_bitmap) };

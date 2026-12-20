@@ -4,18 +4,26 @@
 //! premultiplied BGRA DIB section through an `ID2D1DCRenderTarget`, so the
 //! result can be handed straight to `UpdateLayeredWindow` with `ULW_ALPHA`.
 
+use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
+use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HDC;
-use windows::core::Result;
+use windows::core::{Interface, Result};
+
+use crate::geometry::PathData;
+use crate::text::{self, OutlinedTextStyle};
 
 /// A straight-alpha RGBA colour in the range `0.0..=1.0`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,6 +45,11 @@ impl Color {
         Self { r, g, b, a }
     }
 
+    /// Creates an opaque colour from 8-bit RGB components.
+    pub fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
+        Self::from_rgba8(r, g, b, 255)
+    }
+
     /// Creates a colour from 8-bit straight RGBA components.
     pub fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self::new(
@@ -47,12 +60,178 @@ impl Color {
         )
     }
 
+    /// Parses a WPF hex colour (`#RGB`, `#ARGB`, `#RRGGBB`, or `#AARRGGBB`).
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let s = hex.trim().strip_prefix('#')?;
+        match s.len() {
+            3 => {
+                let r = parse_hex_nibble(s.as_bytes()[0])? * 17;
+                let g = parse_hex_nibble(s.as_bytes()[1])? * 17;
+                let b = parse_hex_nibble(s.as_bytes()[2])? * 17;
+                Some(Self::from_rgb8(r, g, b))
+            }
+            4 => {
+                let a = parse_hex_nibble(s.as_bytes()[0])? * 17;
+                let r = parse_hex_nibble(s.as_bytes()[1])? * 17;
+                let g = parse_hex_nibble(s.as_bytes()[2])? * 17;
+                let b = parse_hex_nibble(s.as_bytes()[3])? * 17;
+                Some(Self::from_rgba8(r, g, b, a))
+            }
+            6 => {
+                let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+                Some(Self::from_rgb8(r, g, b))
+            }
+            8 => {
+                let a = u8::from_str_radix(&s[0..2], 16).ok()?;
+                let r = u8::from_str_radix(&s[2..4], 16).ok()?;
+                let g = u8::from_str_radix(&s[4..6], 16).ok()?;
+                let b = u8::from_str_radix(&s[6..8], 16).ok()?;
+                Some(Self::from_rgba8(r, g, b, a))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns this colour with its alpha replaced (clamped to `0.0..=1.0`).
+    pub fn with_alpha(self, a: f32) -> Self {
+        Self::new(self.r, self.g, self.b, a.clamp(0.0, 1.0))
+    }
+
+    /// Returns this colour with an 8-bit alpha channel.
+    pub fn with_alpha8(self, a: u8) -> Self {
+        self.with_alpha(f32::from(a) / 255.0)
+    }
+
+    /// Linearly mixes two opaque RGB colours, matching C#'s `FolderIconView.Mix`
+    /// (`(byte)Math.Round(a + (b - a) * t)` with ties-to-even rounding).
+    pub fn mix_rgb(a: Self, b: Self, t: f64) -> Self {
+        let mix_ch = |ca: f32, cb: f32| -> u8 {
+            let va = (f64::from(ca) * 255.0).round_ties_even();
+            let vb = (f64::from(cb) * 255.0).round_ties_even();
+            (va + (vb - va) * t).round_ties_even().clamp(0.0, 255.0) as u8
+        };
+        Self::from_rgb8(mix_ch(a.r, b.r), mix_ch(a.g, b.g), mix_ch(a.b, b.b))
+    }
+
     pub(crate) fn to_d2d(self) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
             r: self.r,
             g: self.g,
             b: self.b,
             a: self.a,
+        }
+    }
+}
+
+fn parse_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// One colour stop in a linear gradient (`offset` in `0.0..=1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientStop {
+    pub offset: f32,
+    pub color: Color,
+}
+
+impl GradientStop {
+    pub const fn new(offset: f32, color: Color) -> Self {
+        Self { offset, color }
+    }
+}
+
+/// Fill or stroke brush for vector paths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Brush<'a> {
+    Solid(Color),
+    LinearGradient {
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: &'a [GradientStop],
+    },
+}
+
+/// 2D affine transform (`m11, m12, m21, m22, tx, ty`) applied to vector paths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform2D {
+    pub m11: f32,
+    pub m12: f32,
+    pub m21: f32,
+    pub m22: f32,
+    pub tx: f32,
+    pub ty: f32,
+}
+
+impl Transform2D {
+    pub const IDENTITY: Self = Self {
+        m11: 1.0,
+        m12: 0.0,
+        m21: 0.0,
+        m22: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+
+    pub const fn translate(tx: f32, ty: f32) -> Self {
+        Self {
+            m11: 1.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: 1.0,
+            tx,
+            ty,
+        }
+    }
+
+    pub const fn scale(sx: f32, sy: f32) -> Self {
+        Self {
+            m11: sx,
+            m12: 0.0,
+            m21: 0.0,
+            m22: sy,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    /// Composes `self` followed by `next` (`p * self * next`, Direct2D row-vector order).
+    pub fn then(self, next: Self) -> Self {
+        Self {
+            m11: self.m11 * next.m11 + self.m12 * next.m21,
+            m12: self.m11 * next.m12 + self.m12 * next.m22,
+            m21: self.m21 * next.m11 + self.m22 * next.m21,
+            m22: self.m21 * next.m12 + self.m22 * next.m22,
+            tx: self.tx * next.m11 + self.ty * next.m21 + next.tx,
+            ty: self.tx * next.m12 + self.ty * next.m22 + next.ty,
+        }
+    }
+
+    pub(crate) fn to_d2d(self) -> Matrix3x2 {
+        Matrix3x2 {
+            m11: self.m11,
+            m12: self.m12,
+            m21: self.m21,
+            m22: self.m22,
+            m31: self.tx,
+            m32: self.ty,
+        }
+    }
+
+    fn from_d2d(m: Matrix3x2) -> Self {
+        Self {
+            m11: m.m11,
+            m12: m.m12,
+            m21: m.m21,
+            m22: m.m22,
+            tx: m.m31,
+            ty: m.m32,
         }
     }
 }
@@ -105,13 +284,15 @@ impl Rect {
     }
 }
 
-/// Creates the single-threaded Direct2D factory's DC render target for a
-/// 32-bit premultiplied BGRA DIB.
-pub(crate) fn create_dc_render_target() -> Result<ID2D1DCRenderTarget> {
+/// Creates the single-threaded Direct2D factory, shared DirectWrite factory,
+/// and DC render target for a 32-bit premultiplied BGRA DIB.
+pub(crate) fn create_dc_render_target()
+-> Result<(ID2D1Factory, IDWriteFactory, ID2D1DCRenderTarget)> {
     // SAFETY: no factory options are passed; the single-threaded factory is
     // only used on the UI thread that created it.
     let factory: ID2D1Factory =
         unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
+    let dwrite = text::create_dwrite_factory()?;
     let properties = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -124,7 +305,8 @@ pub(crate) fn create_dc_render_target() -> Result<ID2D1DCRenderTarget> {
         minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
     };
     // SAFETY: `properties` is fully initialised and lives for the call.
-    unsafe { factory.CreateDCRenderTarget(&properties) }
+    let target = unsafe { factory.CreateDCRenderTarget(&properties) }?;
+    Ok((factory, dwrite, target))
 }
 
 /// Binds a DC render target to a memory DC holding a DIB section of
@@ -161,6 +343,8 @@ fn rounded_rect(rect: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
 /// The drawing surface passed to a window's paint callback. Coordinates and
 /// sizes are DIPs; Direct2D maps them to the window's DPI.
 pub struct Canvas<'a> {
+    factory: &'a ID2D1Factory,
+    dwrite: &'a IDWriteFactory,
     target: &'a ID2D1DCRenderTarget,
     width_px: u32,
     height_px: u32,
@@ -169,12 +353,16 @@ pub struct Canvas<'a> {
 
 impl<'a> Canvas<'a> {
     pub(crate) fn new(
+        factory: &'a ID2D1Factory,
+        dwrite: &'a IDWriteFactory,
         target: &'a ID2D1DCRenderTarget,
         width_px: u32,
         height_px: u32,
         dpi: u32,
     ) -> Self {
         Self {
+            factory,
+            dwrite,
             target,
             width_px,
             height_px,
@@ -202,6 +390,158 @@ impl<'a> Canvas<'a> {
         let d2d = color.to_d2d();
         // SAFETY: `d2d` lives for the call; no brush properties means defaults.
         unsafe { self.target.CreateSolidColorBrush(&d2d, None) }
+    }
+
+    fn create_brush(&self, brush: &Brush<'_>) -> Result<ID2D1Brush> {
+        match *brush {
+            Brush::Solid(color) => self.solid_brush(color)?.cast(),
+            Brush::LinearGradient { start, end, stops } => {
+                let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+                    .iter()
+                    .map(|stop| D2D1_GRADIENT_STOP {
+                        position: stop.offset,
+                        color: stop.color.to_d2d(),
+                    })
+                    .collect();
+                // SAFETY: `d2d_stops` lives for the call; gamma 2.2 matches WPF sRGB interpolation.
+                let collection = unsafe {
+                    self.target.CreateGradientStopCollection(
+                        &d2d_stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )
+                }?;
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 {
+                        x: start.0,
+                        y: start.1,
+                    },
+                    endPoint: Vector2 { x: end.0, y: end.1 },
+                };
+                // SAFETY: `props` and `collection` live for the call.
+                let gradient = unsafe {
+                    self.target
+                        .CreateLinearGradientBrush(&props, None, &collection)
+                }?;
+                gradient.cast()
+            }
+        }
+    }
+
+    /// Runs `draw` with `transform` prepended to the current transform, then
+    /// restores the previous transform.
+    pub fn with_transform(&mut self, transform: Transform2D, draw: impl FnOnce(&mut Canvas<'_>)) {
+        let mut previous = Matrix3x2::default();
+        // SAFETY: `previous` is a valid out pointer for GetTransform.
+        unsafe { self.target.GetTransform(&mut previous) };
+        let combined = transform.then(Transform2D::from_d2d(previous)).to_d2d();
+        // SAFETY: sets the combined 2D affine transform for the nested draw calls.
+        unsafe { self.target.SetTransform(&combined) };
+        draw(self);
+        // SAFETY: restores the transform saved above.
+        unsafe { self.target.SetTransform(&previous) };
+    }
+
+    /// Fills a parsed vector path using the given solid or gradient brush.
+    pub fn fill_path(&mut self, path: &PathData, brush: &Brush<'_>) {
+        if path.commands().is_empty() {
+            return;
+        }
+        if let Brush::Solid(color) = brush
+            && color.a <= 0.0
+        {
+            return;
+        }
+        if let Brush::LinearGradient { stops, .. } = brush
+            && stops.is_empty()
+        {
+            return;
+        }
+        let Ok(geometry) = path.to_d2d(self.factory) else {
+            return;
+        };
+        let Ok(d2d_brush) = self.create_brush(brush) else {
+            return;
+        };
+        // SAFETY: `geometry` and `d2d_brush` are live on this UI thread.
+        unsafe { self.target.FillGeometry(&geometry, &d2d_brush, None) };
+    }
+
+    /// Strokes a parsed vector path with the given width and optional round
+    /// caps/joins.
+    pub fn stroke_path(
+        &mut self,
+        path: &PathData,
+        brush: &Brush<'_>,
+        stroke_width: f32,
+        round_join: bool,
+    ) {
+        if path.commands().is_empty() || stroke_width <= 0.0 {
+            return;
+        }
+        if let Brush::Solid(color) = brush
+            && color.a <= 0.0
+        {
+            return;
+        }
+        if let Brush::LinearGradient { stops, .. } = brush
+            && stops.is_empty()
+        {
+            return;
+        }
+        let Ok(geometry) = path.to_d2d(self.factory) else {
+            return;
+        };
+        let Ok(d2d_brush) = self.create_brush(brush) else {
+            return;
+        };
+        let style = if round_join {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            // SAFETY: `props` lives for the call; no dashes.
+            unsafe { self.factory.CreateStrokeStyle(&props, None) }.ok()
+        } else {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_FLAT,
+                endCap: D2D1_CAP_STYLE_FLAT,
+                dashCap: D2D1_CAP_STYLE_FLAT,
+                lineJoin: D2D1_LINE_JOIN_MITER,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            // SAFETY: `props` lives for the call; no dashes.
+            unsafe { self.factory.CreateStrokeStyle(&props, None) }.ok()
+        };
+        // SAFETY: `geometry`, `d2d_brush`, and optional `style` are live.
+        unsafe {
+            self.target
+                .DrawGeometry(&geometry, &d2d_brush, stroke_width, style.as_ref());
+        }
+    }
+
+    /// Draws single-line outlined text centred horizontally inside `bounds`
+    /// with character-ellipsis trimming and optional drop shadow.
+    pub fn draw_outlined_text(&mut self, text: &str, bounds: Rect, style: &OutlinedTextStyle) {
+        let _ = text::draw_outlined_centered(
+            self.factory,
+            self.dwrite,
+            self.target,
+            self.dpi,
+            text,
+            bounds.left,
+            bounds.top,
+            bounds.width(),
+            bounds.height(),
+            style,
+        );
     }
 
     /// Fills an axis-aligned rectangle.

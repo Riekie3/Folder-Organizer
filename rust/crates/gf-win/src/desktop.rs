@@ -9,10 +9,14 @@
 //! back when something minimises it, and never allowed to rise above other
 //! windows.
 
+use std::mem::size_of;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT,
     GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
@@ -276,6 +280,19 @@ pub fn move_owned(hwnd: HWND, x: i32, y: i32) {
     };
 }
 
+/// The primary monitor's work area in physical pixels (`Win32.PrimaryWorkArea`).
+pub fn primary_work_area() -> RECT {
+    // SAFETY: `MONITOR_DEFAULTTOPRIMARY` always returns the primary monitor handle.
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    // SAFETY: `info.cbSize` is set and `info` is a valid out pointer.
+    let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
+    info.rcWork
+}
+
 /// The foreground window (`GetForegroundWindow`), or null when none.
 pub fn foreground_window() -> HWND {
     // SAFETY: reads the calling desktop's foreground window handle.
@@ -465,5 +482,12 @@ mod tests {
         let result = DesktopWindows::wait_for_desktop(Duration::ZERO, Some(&mut pump));
         assert!(result.is_none());
         assert_eq!(pumped, 0);
+    }
+
+    #[test]
+    fn primary_work_area_is_non_empty() {
+        let area = primary_work_area();
+        assert!(area.right > area.left, "work area width: {area:?}");
+        assert!(area.bottom > area.top, "work area height: {area:?}");
     }
 }

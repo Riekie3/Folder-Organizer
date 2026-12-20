@@ -1,17 +1,21 @@
 //! Command line parsing.
 //!
-//! R2.1 wires only the dev-only `--data-dir <dir>` override (section 5.5).
-//! The C# flags (`--tray`, `--reset`, `--host=`) and the other dev flag
-//! (`--render-samples <dir>`) are read by the steps that implement them.
+//! Wires `--data-dir <dir>` (dev override) and `--host=<kind>` (section 5.5).
+//! The remaining flags (`--tray`, `--reset`, `--render-samples <dir>`) are
+//! wired by the steps that implement them.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+
+use crate::desktop::DesktopHostKind;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CommandLine {
     /// `--data-dir <dir>`: overrides the roaming data root (`<dir>`) and the
     /// local data root (`<dir>\local`) through `AppPaths::with_data_dir`.
     pub data_dir: Option<PathBuf>,
+    /// `--host=owned|child-defview|child-progman`: desktop host kind (default `Owned`).
+    pub host_kind: DesktopHostKind,
 }
 
 impl CommandLine {
@@ -29,6 +33,10 @@ impl CommandLine {
                     return Err("--data-dir needs a directory".to_string());
                 }
                 parsed.data_dir = Some(PathBuf::from(value));
+            } else if let Some(text) = arg.to_str()
+                && let Some(value) = text.strip_prefix("--host=")
+            {
+                parsed.host_kind = DesktopHostKind::parse(Some(value));
             }
         }
         Ok(parsed)
@@ -45,7 +53,13 @@ mod tests {
 
     #[test]
     fn no_arguments_means_default_data_paths() {
-        assert_eq!(parse(&[]), Ok(CommandLine { data_dir: None }));
+        assert_eq!(
+            parse(&[]),
+            Ok(CommandLine {
+                data_dir: None,
+                host_kind: DesktopHostKind::Owned,
+            })
+        );
     }
 
     #[test]
@@ -54,6 +68,7 @@ mod tests {
             parse(&["--data-dir", r"C:\temp\gf-test"]),
             Ok(CommandLine {
                 data_dir: Some(PathBuf::from(r"C:\temp\gf-test")),
+                host_kind: DesktopHostKind::Owned,
             })
         );
     }
@@ -76,6 +91,21 @@ mod tests {
             parse(&["--tray", "--reset", "--host=owned", "--data-dir", r"C:\gf",]),
             Ok(CommandLine {
                 data_dir: Some(PathBuf::from(r"C:\gf")),
+                host_kind: DesktopHostKind::Owned,
+            })
+        );
+        assert_eq!(
+            parse(&["--host=child-defview"]),
+            Ok(CommandLine {
+                data_dir: None,
+                host_kind: DesktopHostKind::ChildDefView,
+            })
+        );
+        assert_eq!(
+            parse(&["--host=child-progman"]),
+            Ok(CommandLine {
+                data_dir: None,
+                host_kind: DesktopHostKind::ChildProgman,
             })
         );
     }
@@ -86,6 +116,7 @@ mod tests {
             parse(&["--data-dir", r"C:\first", "--data-dir", r"C:\second"]),
             Ok(CommandLine {
                 data_dir: Some(PathBuf::from(r"C:\second")),
+                host_kind: DesktopHostKind::Owned,
             })
         );
     }

@@ -106,11 +106,13 @@ impl DesktopSurface {
 
     /// The window's screen rectangle in physical pixels (all zero once the
     /// window is gone), matching C# `DesktopSurface.ScreenRect`.
+    #[allow(dead_code)] // Used by drag maths and popup placement in R2.7 / R4.7.
     pub fn screen_rect(&self) -> RECT {
         self.hwnd().map(window_rect).unwrap_or_default()
     }
 
     /// The layered window (painting state and DIB pixel access).
+    #[allow(dead_code)] // Used by tile updates and tests.
     pub fn window(&self) -> Option<&LayeredWindow> {
         self.window.as_ref()
     }
@@ -128,6 +130,7 @@ pub trait DesktopHost {
 
     /// Current Explorer desktop handles, or `None` when the shell is not
     /// available.
+    #[allow(dead_code)] // Used by Phase 4 shell watcher and recovery.
     fn desktop(&self) -> Option<DesktopWindows>;
 
     /// Re-reads Explorer's desktop handles; false when the shell is not ready.
@@ -147,13 +150,16 @@ pub trait DesktopHost {
 
     /// Reconnects an existing surface to the (possibly new) desktop. False
     /// means the caller has to recreate the surface.
+    #[allow(dead_code)] // Used by Phase 4 recovery (R4.2).
     fn reattach(&mut self, surface: &DesktopSurface) -> bool;
 
     /// Moves a surface so its top-left is at screen pixel `(x, y)`.
+    #[allow(dead_code)] // Used by Phase 4 tile dragging (R4.7).
     fn move_surface(&self, surface: &DesktopSurface, x: i32, y: i32);
 
     /// True when the surface is still connected to the current desktop the
     /// way this host expects.
+    #[allow(dead_code)] // Used by Phase 4 recovery verification (R4.2).
     fn is_attached(&self, surface: &DesktopSurface) -> bool;
 }
 

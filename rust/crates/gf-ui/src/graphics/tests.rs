@@ -15,6 +15,8 @@ struct TestSurface {
     bitmap: HBITMAP,
     old_bitmap: HGDIOBJ,
     bits: *mut u8,
+    factory: Option<ID2D1Factory>,
+    dwrite: Option<IDWriteFactory>,
     target: Option<ID2D1DCRenderTarget>,
     width: u32,
     height: u32,
@@ -49,13 +51,15 @@ impl TestSurface {
         // SAFETY: `dc` is a fresh memory DC and `bitmap` is a fresh DIB.
         let old_bitmap = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
         assert!(!old_bitmap.is_invalid());
-        let target = create_dc_render_target().unwrap();
+        let (factory, dwrite, target) = create_dc_render_target().unwrap();
         bind_render_target(&target, dc, width, height).unwrap();
         Self {
             dc,
             bitmap,
             old_bitmap,
             bits: bits as *mut u8,
+            factory: Some(factory),
+            dwrite: Some(dwrite),
             target: Some(target),
             width,
             height,
@@ -69,7 +73,14 @@ impl TestSurface {
     fn paint(&self, dpi: u32, paint: impl FnOnce(&mut Canvas<'_>)) {
         let target = self.target();
         begin_draw(target, dpi).unwrap();
-        let mut canvas = Canvas::new(target, self.width, self.height, dpi);
+        let mut canvas = Canvas::new(
+            self.factory.as_ref().unwrap(),
+            self.dwrite.as_ref().unwrap(),
+            target,
+            self.width,
+            self.height,
+            dpi,
+        );
         paint(&mut canvas);
         end_draw(target).unwrap();
     }
@@ -89,6 +100,8 @@ impl TestSurface {
 impl Drop for TestSurface {
     fn drop(&mut self) {
         self.target = None;
+        self.dwrite = None;
+        self.factory = None;
         // SAFETY: restores the old bitmap, then deletes our own bitmap and DC.
         unsafe {
             SelectObject(self.dc, self.old_bitmap);
@@ -154,11 +167,25 @@ fn rounded_rect_clamps_the_radius_to_half_the_smaller_side() {
 #[test]
 fn canvas_reports_dpi_and_sizes() {
     let surface = TestSurface::new(96, 48);
-    let canvas = Canvas::new(surface.target(), 96, 48, 96);
+    let canvas = Canvas::new(
+        surface.factory.as_ref().unwrap(),
+        surface.dwrite.as_ref().unwrap(),
+        surface.target(),
+        96,
+        48,
+        96,
+    );
     assert_eq!(canvas.dpi(), 96);
     assert_eq!(canvas.size_pixels(), (96, 48));
     assert_eq!(canvas.size_dips(), (96.0, 48.0));
-    let canvas = Canvas::new(surface.target(), 96, 48, 192);
+    let canvas = Canvas::new(
+        surface.factory.as_ref().unwrap(),
+        surface.dwrite.as_ref().unwrap(),
+        surface.target(),
+        96,
+        48,
+        192,
+    );
     assert_eq!(canvas.dpi(), 192);
     assert_eq!(canvas.size_pixels(), (96, 48));
     assert_eq!(canvas.size_dips(), (48.0, 24.0));
@@ -295,4 +322,97 @@ fn canvas_draws_in_dips_at_the_target_dpi() {
     assert_eq!(surface.pixel(24, 24), [255, 0, 0, 255]);
     assert_eq!(surface.pixel(71, 71), [255, 0, 0, 255]);
     assert_eq!(surface.pixel(72, 72), [0, 0, 0, 0]);
+}
+
+#[test]
+fn color_from_hex_and_mix_match_wpf() {
+    assert_eq!(
+        Color::from_hex("#64D5FD"),
+        Some(Color::from_rgb8(0x64, 0xD5, 0xFD))
+    );
+    assert_eq!(
+        Color::from_hex("#E0242934"),
+        Some(Color::from_rgba8(0x24, 0x29, 0x34, 0xE0))
+    );
+    assert_eq!(
+        Color::from_hex("#0f8"),
+        Some(Color::from_rgb8(0x00, 0xFF, 0x88))
+    );
+    assert_eq!(
+        Color::from_hex("#8f04"),
+        Some(Color::from_rgba8(0xFF, 0x00, 0x44, 0x88))
+    );
+    assert_eq!(Color::from_hex("64D5FD"), None);
+    assert_eq!(Color::from_hex("#12345"), None);
+    assert_eq!(Color::from_hex("#GGGGGG"), None);
+
+    // Work folder front/back mix: Mix(#1F9DFB, #64D5FD, 0.22)
+    let front = Color::from_hex("#64D5FD").unwrap();
+    let back = Color::from_hex("#1F9DFB").unwrap();
+    let mixed = Color::mix_rgb(back, front, 0.22);
+    // R: 31 + 69*0.22 = 46.18 -> 46; G: 157 + 56*0.22 = 169.32 -> 169; B: 251 + 2*0.22 = 251.44 -> 251
+    assert_eq!(mixed, Color::from_rgb8(46, 169, 251));
+}
+
+#[test]
+fn fill_path_renders_linear_gradient_and_even_odd_holes() {
+    let surface = TestSurface::new(40, 40);
+    // Outer square (4..36) with inner hole (14..26) cut by F0 (even-odd).
+    let donut =
+        PathData::parse("F0 M4,4 L36,4 L36,36 L4,36 Z M14,14 L26,14 L26,26 L14,26 Z").unwrap();
+    let stops = [
+        GradientStop::new(0.0, Color::from_rgb8(255, 0, 0)),
+        GradientStop::new(1.0, Color::from_rgb8(0, 0, 255)),
+    ];
+    let brush = Brush::LinearGradient {
+        start: (0.0, 4.0),
+        end: (0.0, 36.0),
+        stops: &stops,
+    };
+
+    surface.paint(96, |canvas| {
+        canvas.fill_path(&donut, &brush);
+    });
+
+    // Top bar near y=6 is mostly red; bottom bar near y=34 is mostly blue.
+    let top = surface.pixel(20, 6);
+    let bottom = surface.pixel(20, 34);
+    assert_eq!(top[3], 255);
+    assert!(top[2] > 200 && top[0] < 40, "expected red top, got {top:?}");
+    assert_eq!(bottom[3], 255);
+    assert!(
+        bottom[0] > 200 && bottom[2] < 40,
+        "expected blue bottom, got {bottom:?}"
+    );
+    // Centre hole (20, 20) and outside corner (1, 1) stay completely transparent.
+    assert_eq!(
+        surface.pixel(20, 20),
+        [0, 0, 0, 0],
+        "even-odd hole must be cut"
+    );
+    assert_eq!(surface.pixel(1, 1), [0, 0, 0, 0], "outside must be clear");
+}
+
+#[test]
+fn with_transform_scales_translates_and_restores() {
+    let surface = TestSurface::new(40, 40);
+    let square = PathData::parse("M0,0 L10,0 L10,10 L0,10 Z").unwrap();
+
+    surface.paint(96, |canvas| {
+        let xform = Transform2D::scale(2.0, 2.0).then(Transform2D::translate(10.0, 10.0));
+        canvas.with_transform(xform, |c| {
+            c.fill_path(&square, &Brush::Solid(Color::from_rgb8(0, 255, 0)));
+        });
+        // After restoring transform, this paints at (0..4, 0..4) unmodified.
+        canvas.fill_rect(
+            Rect::from_xywh(0.0, 0.0, 4.0, 4.0),
+            Color::from_rgb8(255, 0, 0),
+        );
+    });
+
+    // Transformed square covers [10..30, 10..30].
+    assert_eq!(surface.pixel(20, 20), [0, 255, 0, 255]);
+    assert_eq!(surface.pixel(8, 20), [0, 0, 0, 0]);
+    // Restored rect covers [0..4, 0..4].
+    assert_eq!(surface.pixel(2, 2), [0, 0, 255, 255]);
 }
