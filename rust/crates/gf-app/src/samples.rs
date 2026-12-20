@@ -16,10 +16,16 @@ use gf_core::layout::{FolderTileMetrics, RectInt};
 use gf_core::model::{FolderDef, FolderItem, FolderItemType, FolderSize, GlassAppearance};
 use gf_core::popup::PopupGrid;
 use gf_ui::geometry::{PathData, folder_glyphs};
+use gf_ui::glass::card::{GlassCard, SHADOW_MARGIN};
 use gf_ui::glass::snapshot::BackdropSnapshot;
 use gf_ui::graphics::{Brush, Color, GradientStop, OffscreenSurface, Rect, Transform2D};
+use gf_ui::theme::ThemeColors;
+use gf_ui::widget::WidgetHost;
 use gf_win::wic::encode_png_pbgra;
 
+use crate::gallery::{
+    GALLERY_CARD_HEIGHT, GALLERY_CARD_WIDTH, GalleryCallbacks, build_gallery_root,
+};
 use crate::popup::{FolderPopup, PopupGeometry, PopupItemIcon};
 
 const SCENE_WIDTH: i32 = 1920;
@@ -121,6 +127,113 @@ pub fn render_gate_a_samples(output_dir: &Path) -> Result<(), String> {
         surface.height(),
     )
     .map_err(|e| format!("PNG encode failed: {e}"))?;
+
+    // R3.8: render dark and light control gallery windows over the same synthetic wallpaper.
+    render_gallery_sample(
+        output_dir,
+        "gallery-dark.png",
+        &wallpaper,
+        monitor_area,
+        false,
+    )?;
+    render_gallery_sample(
+        output_dir,
+        "gallery-light.png",
+        &wallpaper,
+        monitor_area,
+        true,
+    )?;
+
+    Ok(())
+}
+
+fn render_gallery_sample(
+    output_dir: &Path,
+    filename: &str,
+    wallpaper: &[u8],
+    monitor_area: RectInt,
+    is_light: bool,
+) -> Result<(), String> {
+    let appearance = GlassAppearance::default();
+    let card_w_px = (GALLERY_CARD_WIDTH as f64 * SCENE_SCALE).round() as i32;
+    let card_h_px = (GALLERY_CARD_HEIGHT as f64 * SCENE_SCALE).round() as i32;
+    let card_left = (SCENE_WIDTH - card_w_px) / 2;
+    let card_top = (SCENE_WORK_HEIGHT - card_h_px) / 2;
+    let card_screen_px = RectInt::new(card_left, card_top, card_w_px, card_h_px);
+
+    let pad_px = (SHADOW_MARGIN as f64 * SCENE_SCALE).round() as i32;
+    let crop_left = (card_left - pad_px).max(0);
+    let crop_top = (card_top - pad_px).max(0);
+    let crop_right = (card_left + card_w_px + pad_px).min(SCENE_WIDTH);
+    let crop_bottom = (card_top + card_h_px + pad_px + 16).min(SCENE_HEIGHT);
+    let crop_w = (crop_right - crop_left).max(1) as u32;
+    let crop_h = (crop_bottom - crop_top).max(1) as u32;
+
+    let snapshot = BackdropSnapshot::from_pixels(
+        wallpaper,
+        SCENE_WIDTH,
+        SCENE_HEIGHT,
+        monitor_area,
+        SCENE_SCALE,
+        appearance.blur_radius,
+        false,
+    );
+    let mut card = GlassCard::new();
+    card.set_backdrop(Some(snapshot));
+    card.apply_appearance(&appearance, is_light, true);
+
+    let mut host = WidgetHost::new(build_gallery_root(is_light, GalleryCallbacks::default()));
+    host.layout(Rect::from_xywh(
+        0.0,
+        0.0,
+        GALLERY_CARD_WIDTH,
+        GALLERY_CARD_HEIGHT,
+    ));
+    let theme = ThemeColors::for_light(is_light);
+    let card_in_crop = Rect::from_xywh(
+        (card_left - crop_left) as f32 / SCENE_SCALE as f32,
+        (card_top - crop_top) as f32 / SCENE_SCALE as f32,
+        GALLERY_CARD_WIDTH,
+        GALLERY_CARD_HEIGHT,
+    );
+
+    let mut surface = OffscreenSurface::new(crop_w, crop_h)
+        .map_err(|e| format!("OffscreenSurface failed: {e}"))?;
+    surface
+        .paint(SCENE_DPI, |canvas| {
+            let (w_dips, h_dips) = canvas.size_dips();
+            canvas.draw_bgra_bitmap(
+                wallpaper,
+                SCENE_WIDTH as u32,
+                SCENE_HEIGHT as u32,
+                (SCENE_WIDTH * 4) as u32,
+                Rect::from_xywh(0.0, 0.0, w_dips, h_dips),
+                Some(Rect::from_xywh(
+                    crop_left as f32,
+                    crop_top as f32,
+                    crop_w as f32,
+                    crop_h as f32,
+                )),
+                1.0,
+            );
+            card.paint(canvas, card_in_crop, card_screen_px, |c, _r| {
+                c.with_transform(
+                    Transform2D::translate(card_in_crop.left, card_in_crop.top),
+                    |c| {
+                        host.paint(c, theme, is_light);
+                    },
+                );
+            });
+        })
+        .map_err(|e| format!("Gallery offscreen paint failed: {e}"))?;
+
+    encode_png_pbgra(
+        &output_dir.join(filename),
+        surface.pixels(),
+        surface.width(),
+        surface.height(),
+    )
+    .map_err(|e| format!("PNG encode failed for {filename}: {e}"))?;
     Ok(())
 }
 
@@ -325,16 +438,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gf-samples-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        render_gate_a_samples(&dir).expect("render gate-a-popup.png");
-        let png = dir.join("gate-a-popup.png");
-        assert!(png.is_file(), "expected {}", png.display());
-        let bytes = fs::read(&png).unwrap();
-        assert!(
-            bytes.len() > 10_000,
-            "PNG should be non-trivial ({} bytes)",
-            bytes.len()
-        );
-        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        render_gate_a_samples(&dir).expect("render samples");
+        for name in ["gate-a-popup.png", "gallery-dark.png", "gallery-light.png"] {
+            let png = dir.join(name);
+            assert!(png.is_file(), "expected {}", png.display());
+            let bytes = fs::read(&png).unwrap();
+            assert!(
+                bytes.len() > 10_000,
+                "{name} should be non-trivial ({} bytes)",
+                bytes.len()
+            );
+            assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -16,6 +16,7 @@
 
 mod args;
 mod desktop;
+mod gallery;
 mod icon_cache;
 mod popup;
 mod samples;
@@ -30,8 +31,10 @@ use desktop::{DesktopHost, DesktopSurface, ProgmanOwnedHost};
 use gf_core::config::{AppPaths, ConfigurationManager};
 use gf_core::layout::{FolderTileMetrics, RectInt};
 use gf_core::log::DiagnosticService;
-use gf_core::model::{FolderDef, GlassAppearance};
+use gf_core::model::{AppSettings, AppTheme, FolderDef, GlassAppearance};
 use gf_core::popup::PopupGrid;
+use gf_ui::appearance::AppearanceService;
+use gf_ui::glass::window::{GlassWindow, GlassWindowOptions};
 use gf_ui::window::LayeredWindow;
 use gf_win::clock::LocalTimeClock;
 use gf_win::com::ComApartment;
@@ -49,6 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 const WM_APP_TILE_CLICKED: u32 = WM_APP + 0x10;
 const WM_APP_POPUP_CLOSE: u32 = WM_APP + 0x11;
 const WM_APP_ICON_READY: u32 = WM_APP + 0x12;
+const WM_APP_GALLERY_THEME: u32 = WM_APP + 0x13;
+const WM_APP_GALLERY_CLOSE: u32 = WM_APP + 0x14;
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -77,6 +82,16 @@ fn run() -> u8 {
         };
     }
 
+    if command_line.gallery {
+        return match run_gallery() {
+            Ok(code) => code,
+            Err(message) => {
+                eprintln!("GlassFolders: {message}");
+                1
+            }
+        };
+    }
+
     let paths = match command_line.data_dir.as_deref() {
         Some(dir) => AppPaths::with_data_dir(dir),
         None => AppPaths::resolve(),
@@ -95,6 +110,83 @@ fn run() -> u8 {
             1
         }
     }
+}
+
+fn run_gallery() -> Result<u8, String> {
+    let _apartment = ComApartment::init_apartment()
+        .map_err(|e| format!("COM apartment initialisation failed: {e}"))?;
+    let msg_win = MessageWindow::create()
+        .map_err(|e| format!("Could not create hidden message window: {e}"))?;
+    let _ctrl = ConsoleCloseHandler::install(msg_win.hwnd()).ok();
+
+    let mut appearance = AppearanceService::new();
+    let mut settings = AppSettings {
+        theme: AppTheme::Dark,
+        ..Default::default()
+    };
+    appearance.apply(&settings);
+
+    let dispatch_hwnd = msg_win.hwnd();
+    let close_hwnd = dispatch_hwnd;
+    let theme_hwnd = dispatch_hwnd;
+    let root = gallery::build_gallery_root(
+        appearance.is_light(),
+        gallery::GalleryCallbacks {
+            on_theme_change: Some(Box::new(move |is_light| {
+                let _ = post_message(
+                    theme_hwnd,
+                    WM_APP_GALLERY_THEME,
+                    WPARAM(usize::from(is_light)),
+                    LPARAM(0),
+                );
+            })),
+            on_close: Some(Box::new(move || {
+                let _ = post_message(close_hwnd, WM_APP_GALLERY_CLOSE, WPARAM(0), LPARAM(0));
+            })),
+        },
+    );
+
+    let mut opts = GlassWindowOptions::new(
+        "GlassFolders Control Gallery",
+        gallery::GALLERY_CARD_WIDTH,
+        gallery::GALLERY_CARD_HEIGHT,
+    );
+    opts.tool_window = false;
+    opts.on_close = Some(Box::new(move || {
+        let _ = post_message(dispatch_hwnd, WM_APP_GALLERY_CLOSE, WPARAM(0), LPARAM(0));
+    }));
+
+    let gallery_win = GlassWindow::new(opts, &appearance, root)
+        .map_err(|e| format!("Could not create gallery window: {e}"))?;
+    gallery_win.show();
+
+    let code = run_message_loop_with(dispatch_hwnd, |msg, wparam, _lparam| match msg {
+        WM_APP_GALLERY_THEME => {
+            let is_light = wparam.0 != 0;
+            settings.theme = if is_light {
+                AppTheme::Light
+            } else {
+                AppTheme::Dark
+            };
+            appearance.apply(&settings);
+            gallery_win.apply_appearance(
+                appearance.glass(),
+                appearance.is_light(),
+                appearance.is_glass_allowed(),
+            );
+        }
+        WM_APP_GALLERY_CLOSE => {
+            let _ = post_message(
+                dispatch_hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        _ => {}
+    });
+    drop(gallery_win);
+    Ok(u8::try_from(code).unwrap_or(1))
 }
 
 /// Creates the apartment, hidden window, console handler and desktop folder

@@ -19,6 +19,9 @@ pub struct CommandLine {
     /// `--render-samples <dir>`: renders the synthetic sample scene off-screen
     /// into `<dir>` and exits cleanly without showing any window.
     pub render_samples: Option<PathBuf>,
+    /// `--gallery`: dev-only interactive window showing every R3.5 control in
+    /// Dark and Light themes.
+    pub gallery: bool,
 }
 
 impl CommandLine {
@@ -44,6 +47,8 @@ impl CommandLine {
                     return Err("--render-samples needs a directory".to_string());
                 }
                 parsed.render_samples = Some(PathBuf::from(value));
+            } else if arg == "--gallery" {
+                parsed.gallery = true;
             } else if let Some(text) = arg.to_str()
                 && let Some(value) = text.strip_prefix("--host=")
             {
@@ -70,6 +75,7 @@ mod tests {
                 data_dir: None,
                 host_kind: DesktopHostKind::Owned,
                 render_samples: None,
+                gallery: false,
             })
         );
     }
@@ -82,6 +88,7 @@ mod tests {
                 data_dir: Some(PathBuf::from(r"C:\temp\gf-test")),
                 host_kind: DesktopHostKind::Owned,
                 render_samples: None,
+                gallery: false,
             })
         );
         assert_eq!(
@@ -90,6 +97,16 @@ mod tests {
                 data_dir: None,
                 host_kind: DesktopHostKind::Owned,
                 render_samples: Some(PathBuf::from(r"C:\temp\shots")),
+                gallery: false,
+            })
+        );
+        assert_eq!(
+            parse(&["--gallery"]),
+            Ok(CommandLine {
+                data_dir: None,
+                host_kind: DesktopHostKind::Owned,
+                render_samples: None,
+                gallery: true,
             })
         );
     }
@@ -118,6 +135,7 @@ mod tests {
                 data_dir: Some(PathBuf::from(r"C:\gf")),
                 host_kind: DesktopHostKind::Owned,
                 render_samples: None,
+                gallery: false,
             })
         );
         assert_eq!(
@@ -126,6 +144,7 @@ mod tests {
                 data_dir: None,
                 host_kind: DesktopHostKind::ChildDefView,
                 render_samples: None,
+                gallery: false,
             })
         );
         assert_eq!(
@@ -134,6 +153,7 @@ mod tests {
                 data_dir: None,
                 host_kind: DesktopHostKind::ChildProgman,
                 render_samples: None,
+                gallery: false,
             })
         );
     }
@@ -146,6 +166,7 @@ mod tests {
                 data_dir: Some(PathBuf::from(r"C:\second")),
                 host_kind: DesktopHostKind::Owned,
                 render_samples: None,
+                gallery: false,
             })
         );
     }

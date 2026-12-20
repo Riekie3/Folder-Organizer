@@ -273,11 +273,11 @@ impl GlassCard {
                 (card_rect.left, card_rect.bottom),
                 &gloss_stops,
             );
-        });
 
-        // 5. Card content inside the card rectangle (outside the backdrop clip
-        //    only if it needs to, though items stay inside card_rect).
-        draw_content(canvas, card_rect);
+            // 5. Card content clipped to the card's rounded corners, matching
+            //    C# GlassCard's rounded ContentPresenter clip.
+            draw_content(c, card_rect);
+        });
 
         // 6. Crisp 1.2-DIP white rim around the card edge.
         if self.rim_opacity > 0.001 {
