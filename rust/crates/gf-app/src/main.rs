@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use args::CommandLine;
 use desktop::{DesktopHost, DesktopSurface, ProgmanOwnedHost};
 use gf_core::config::{AppPaths, ConfigurationManager};
-use gf_core::layout::{FolderTileMetrics, MonitorDisplacementManager, RectInt};
+use gf_core::layout::{DesktopGrid, FolderTileMetrics, MonitorDisplacementManager, RectInt};
 use gf_core::log::DiagnosticService;
 use gf_core::model::{AppSettings, AppTheme, FolderDef, FolderSize, GlassAppearance};
 use gf_core::popup::PopupGrid;
@@ -44,6 +44,7 @@ use gf_win::desktop::primary_work_area;
 use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, post_message, run_message_loop_with,
 };
+use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
 use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
 use icon_cache::{IconCacheService, LoadedItemIcon};
@@ -440,7 +441,6 @@ fn create_prototype_tiles(
         return Vec::new();
     }
 
-    FolderTileMetrics::set_desktop_icon_size(48.0);
     let primary = monitor_service.primary_monitor();
     let monitors = monitor_service.monitors();
     let work_area = if primary.work_area.width > 0 && primary.work_area.height > 0 {
@@ -454,15 +454,14 @@ fn create_prototype_tiles(
     } else {
         1.0
     };
+    let (cell_width_dip, cell_height_dip, _grid, _icon_cells) =
+        read_desktop_grid(work_area, scale, log);
     let mut surfaces = Vec::with_capacity(folders.len());
     let mut default_y = work_area.top + 120;
 
     for (index, folder) in folders.iter().enumerate() {
-        let metrics = FolderTileMetrics::for_folder_size(
-            folder.size,
-            FALLBACK_CELL_WIDTH_DIP,
-            FALLBACK_CELL_HEIGHT_DIP,
-        );
+        let metrics =
+            FolderTileMetrics::for_folder_size(folder.size, cell_width_dip, cell_height_dip);
         let tile = FolderTile::new(folder, metrics).with_on_click(move || {
             let _ = post_message(dispatch_hwnd, WM_APP_TILE_CLICKED, WPARAM(index), LPARAM(0));
         });
@@ -504,6 +503,39 @@ fn create_prototype_tiles(
         }
     }
     surfaces
+}
+
+fn read_desktop_grid(
+    work_area: RectInt,
+    scale: f64,
+    log: &DiagnosticService,
+) -> (f64, f64, DesktopGrid, Vec<RectInt>) {
+    let (cell_w, cell_h, icon_cells) = match icon_grid::try_read() {
+        Ok(snapshot) => {
+            FolderTileMetrics::set_desktop_icon_size(f64::from(snapshot.icon_size.clamp(16, 256)));
+            if snapshot.auto_arrange {
+                log.log_info(
+                    "Desktop 'Auto arrange icons' is on: Windows may later move its icons under a folder",
+                );
+            }
+            (snapshot.cell_width, snapshot.cell_height, snapshot.cells)
+        }
+        Err(failure) => {
+            log.log_warn(
+                &format!(
+                    "Desktop icon grid unavailable ({failure}); assuming the default grid with no icons"
+                ),
+                None,
+            );
+            let fallback_w = (FALLBACK_CELL_WIDTH_DIP * scale).round_ties_even() as i32;
+            let fallback_h = (FALLBACK_CELL_HEIGHT_DIP * scale).round_ties_even() as i32;
+            (fallback_w, fallback_h, Vec::new())
+        }
+    };
+    let cell_width_dip = f64::from(cell_w) / scale;
+    let cell_height_dip = f64::from(cell_h) / scale;
+    let grid = DesktopGrid::create(work_area, cell_w, cell_h, &icon_cells);
+    (cell_width_dip, cell_height_dip, grid, icon_cells)
 }
 
 fn select_visible_folders(config: &ConfigurationManager) -> Vec<FolderDef> {
