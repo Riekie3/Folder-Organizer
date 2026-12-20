@@ -18,6 +18,7 @@ mod args;
 mod desktop;
 mod gallery;
 mod icon_cache;
+mod monitors;
 mod popup;
 mod recovery;
 mod samples;
@@ -30,9 +31,9 @@ use std::time::{Duration, Instant};
 use args::CommandLine;
 use desktop::{DesktopHost, DesktopSurface, ProgmanOwnedHost};
 use gf_core::config::{AppPaths, ConfigurationManager};
-use gf_core::layout::{FolderTileMetrics, RectInt};
+use gf_core::layout::{FolderTileMetrics, MonitorDisplacementManager, RectInt};
 use gf_core::log::DiagnosticService;
-use gf_core::model::{AppSettings, AppTheme, FolderDef, GlassAppearance};
+use gf_core::model::{AppSettings, AppTheme, FolderDef, FolderSize, GlassAppearance};
 use gf_core::popup::PopupGrid;
 use gf_ui::appearance::AppearanceService;
 use gf_ui::glass::window::{GlassWindow, GlassWindowOptions};
@@ -46,6 +47,9 @@ use gf_win::message_window::{
 use gf_win::shell::launch::ShellLauncher;
 use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
 use icon_cache::{IconCacheService, LoadedItemIcon};
+use monitors::{
+    MONITOR_DEBOUNCE_TIMER_ID, MonitorService, apply_monitors_changed, register_folder_placement,
+};
 use popup::FolderPopup;
 use recovery::{ExplorerRecoveryDriver, RECOVERY_TIMER_ID, verify_all_surfaces};
 use tile::{FALLBACK_CELL_HEIGHT_DIP, FALLBACK_CELL_WIDTH_DIP, FolderTile};
@@ -61,6 +65,7 @@ const WM_APP_SHELL_LOST: u32 = WM_APP + 0x15;
 const WM_APP_SHELL_READY: u32 = WM_APP + 0x16;
 const WM_APP_SYSTEM_RESUMED: u32 = WM_APP + 0x17;
 const WM_APP_DISPLAY_CHANGED: u32 = WM_APP + 0x18;
+const WM_APP_SETTING_CHANGED: u32 = WM_APP + 0x19;
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -230,7 +235,7 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
             ShellEvent::ShellReady => WM_APP_SHELL_READY,
             ShellEvent::SystemResumed => WM_APP_SYSTEM_RESUMED,
             ShellEvent::DisplayChanged | ShellEvent::DpiChanged => WM_APP_DISPLAY_CHANGED,
-            ShellEvent::SettingChanged(_) => return,
+            ShellEvent::SettingChanged(_) => WM_APP_SETTING_CHANGED,
         };
         let _ = post_message(watch_hwnd, msg, WPARAM(0), LPARAM(0));
     }) {
@@ -241,8 +246,17 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
         }
     };
 
+    let mut monitor_service = MonitorService::new(Some(dispatch_hwnd), Arc::clone(&log));
+    let mut displacement = MonitorDisplacementManager::new();
     let mut host = ProgmanOwnedHost::new();
-    let mut tile_surfaces = create_prototype_tiles(&mut host, &folders, dispatch_hwnd, &log);
+    let mut tile_surfaces = create_prototype_tiles(
+        &mut host,
+        &folders,
+        &monitor_service,
+        &mut displacement,
+        dispatch_hwnd,
+        &log,
+    );
     if let (Some(watcher), Some(desktop)) = (shell_watcher.as_mut(), host.desktop()) {
         watcher.watch(desktop.progman);
     }
@@ -360,14 +374,40 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
             recovery.notify_system_resume(|| verify_all_surfaces(&host, &tile_surfaces));
         }
         WM_APP_DISPLAY_CHANGED => {
+            monitor_service.notify_display_changed();
             recovery.verify_or_recover(|| verify_all_surfaces(&host, &tile_surfaces));
+        }
+        WM_APP_SETTING_CHANGED => {
+            monitor_service.notify_display_changed();
         }
         WM_TIMER if wparam.0 == RECOVERY_TIMER_ID => {
             recovery.on_timer_desktop(&mut host, &tile_surfaces, shell_watcher.as_mut(), &log);
         }
+        WM_TIMER
+            if wparam.0 == MONITOR_DEBOUNCE_TIMER_ID
+                && monitor_service.on_timer(wparam.0).is_some() =>
+        {
+            let medium = FolderTileMetrics::for_folder_size(
+                FolderSize::Medium,
+                FALLBACK_CELL_WIDTH_DIP,
+                FALLBACK_CELL_HEIGHT_DIP,
+            );
+            let scale = monitor_service.primary_monitor().dpi_scale.max(0.5);
+            let tile_w = (medium.window_width() * scale).round() as i32;
+            let tile_h = (medium.window_height() * scale).round() as i32;
+            apply_monitors_changed(
+                &mut displacement,
+                monitor_service.monitors(),
+                tile_w,
+                tile_h,
+                &host,
+                &tile_surfaces,
+            );
+        }
         _ => {}
     });
 
+    monitor_service.dispose();
     recovery.dispose();
     drop(shell_watcher);
     drop(active_popup);
@@ -387,6 +427,8 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
 fn create_prototype_tiles(
     host: &mut ProgmanOwnedHost,
     folders: &[FolderDef],
+    monitor_service: &MonitorService,
+    displacement: &mut MonitorDisplacementManager,
     dispatch_hwnd: HWND,
     log: &DiagnosticService,
 ) -> Vec<DesktopSurface> {
@@ -399,9 +441,21 @@ fn create_prototype_tiles(
     }
 
     FolderTileMetrics::set_desktop_icon_size(48.0);
-    let work_area = primary_work_area();
+    let primary = monitor_service.primary_monitor();
+    let monitors = monitor_service.monitors();
+    let work_area = if primary.work_area.width > 0 && primary.work_area.height > 0 {
+        primary.work_area
+    } else {
+        let rc = primary_work_area();
+        RectInt::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    };
+    let scale = if primary.dpi_scale > 0.0 {
+        primary.dpi_scale
+    } else {
+        1.0
+    };
     let mut surfaces = Vec::with_capacity(folders.len());
-    let mut y = work_area.top + 120;
+    let mut default_y = work_area.top + 120;
 
     for (index, folder) in folders.iter().enumerate() {
         let metrics = FolderTileMetrics::for_folder_size(
@@ -413,7 +467,20 @@ fn create_prototype_tiles(
             let _ = post_message(dispatch_hwnd, WM_APP_TILE_CLICKED, WPARAM(index), LPARAM(0));
         });
         let size_dips = tile.window_size_dips();
-        let x = work_area.left + 120;
+        let tile_w = (f64::from(size_dips.0) * scale).round() as i32;
+        let tile_h = (f64::from(size_dips.1) * scale).round() as i32;
+        let default_x = work_area.left + 120;
+        let placement = register_folder_placement(
+            displacement,
+            &folder.id,
+            default_x,
+            default_y,
+            (tile_w, tile_h),
+            monitors,
+            &primary,
+        );
+        let x = placement.absolute_x;
+        let y = placement.absolute_y;
 
         match host.create_surface(&folder.id, Box::new(tile), x, y, size_dips) {
             Ok(surface) => {
@@ -426,7 +493,7 @@ fn create_prototype_tiles(
                     y
                 ));
                 surfaces.push(surface);
-                y += 140;
+                default_y += 140;
             }
             Err(error) => {
                 log.log_error(

@@ -89,6 +89,15 @@ pub struct DesktopSurface {
 }
 
 impl DesktopSurface {
+    /// Wraps an already-created layered window as a surface.
+    #[cfg(test)]
+    pub(crate) fn from_window(id: String, window: LayeredWindow) -> Self {
+        Self {
+            id,
+            window: Some(window),
+        }
+    }
+
     /// The folder id this surface was created for.
     pub fn id(&self) -> &str {
         &self.id
