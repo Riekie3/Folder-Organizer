@@ -11,4 +11,5 @@ pub mod desktop;
 pub mod ime;
 pub mod message_window;
 pub mod shell;
+pub mod shell_watcher;
 pub mod wic;
