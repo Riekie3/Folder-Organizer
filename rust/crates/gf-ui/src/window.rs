@@ -41,11 +41,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, HICON, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, RegisterClassExW,
     SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UnregisterClassW, UpdateLayeredWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_LAYERED, WS_POPUP, XBUTTON1, XBUTTON2,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UnregisterClassW,
+    UpdateLayeredWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASS_STYLES,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_POPUP, XBUTTON1, XBUTTON2,
 };
 use windows::core::{Error, PCWSTR, Result};
 
@@ -167,7 +168,7 @@ impl WindowContext {
 ///
 /// All positions and sizes are DIPs relative to the window's top-left
 /// corner unless stated otherwise.
-pub trait WindowHandler {
+pub trait WindowHandler: std::any::Any {
     /// Paints the window. The canvas has already been cleared to transparent
     /// black and is drawn in DIP coordinates for the window's DPI.
     fn paint(&mut self, canvas: &mut Canvas<'_>);
@@ -206,6 +207,13 @@ pub trait WindowHandler {
 
     /// The horizontal wheel was turned; `delta` is the raw wheel delta.
     fn mouse_hwheel(&mut self, _ctx: &WindowContext, _delta: i32, _x: f32, _y: f32) {}
+
+    /// A non-system key was pressed while this window has keyboard focus
+    /// (`WM_KEYDOWN`; `vk` is the virtual-key code, e.g. `VK_ESCAPE`).
+    fn key_down(&mut self, _ctx: &WindowContext, _vk: u32) {}
+
+    /// The window lost activation (`WM_ACTIVATE` with `WA_INACTIVE`).
+    fn deactivated(&mut self, _ctx: &WindowContext) {}
 
     /// Raw window-procedure hook, called before this crate's own handling.
     /// Return `Some(result)` to mark the message handled, or `None` to let
@@ -778,13 +786,28 @@ impl LayeredWindow {
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
 
-    /// Shows and activates the window (`SW_SHOW`).
+    /// Shows and activates the window (`SW_SHOW` + `SetForegroundWindow`).
     pub fn show(&self) {
         // SAFETY: `hwnd` is a live top-level window owned by this value.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
+        // SAFETY: brings the popup to foreground so it receives Escape and deactivation.
+        let _ = unsafe { SetForegroundWindow(self.hwnd) };
         // SAFETY: marks the window so a resize made while hidden is painted
         // on the next WM_PAINT; InvalidateRect never re-enters the window.
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
+    /// Runs `f` with mutable access to the concrete handler type `H`, if it
+    /// matches and is not currently borrowed.
+    pub fn with_handler<H: WindowHandler + 'static, R>(
+        &self,
+        f: impl FnOnce(&mut H) -> R,
+    ) -> Option<R> {
+        with_state(self.hwnd, |state| {
+            let any: &mut dyn std::any::Any = state.handler.as_mut();
+            any.downcast_mut::<H>().map(f)
+        })
+        .flatten()
     }
 
     /// Hides the window.
@@ -1152,6 +1175,30 @@ unsafe extern "system" fn window_proc(
                     state.handler.mouse_hwheel(&ctx, delta, x, y);
                 }
             });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u32;
+            with_state(hwnd, |state| {
+                if !state.ready {
+                    return;
+                }
+                let ctx = WindowContext::new(hwnd, state.dpi);
+                state.handler.key_down(&ctx, vk);
+            });
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let active_state = (wparam.0 & 0xFFFF) as u32;
+            if active_state == WA_INACTIVE {
+                with_state(hwnd, |state| {
+                    if !state.ready {
+                        return;
+                    }
+                    let ctx = WindowContext::new(hwnd, state.dpi);
+                    state.handler.deactivated(&ctx);
+                });
+            }
             LRESULT(0)
         }
         _ => {

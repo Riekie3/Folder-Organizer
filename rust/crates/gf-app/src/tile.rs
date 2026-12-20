@@ -11,7 +11,7 @@ use gf_core::model::{FolderDef, FolderPalette};
 use gf_ui::geometry::{PathData, folder_glyphs};
 use gf_ui::graphics::{Brush, Canvas, Color, GradientStop, Rect, Transform2D};
 use gf_ui::text::OutlinedTextStyle;
-use gf_ui::window::WindowHandler;
+use gf_ui::window::{MouseButton, WindowContext, WindowHandler};
 
 /// Design-space dimensions of `FolderIconView` (`64 x 54`).
 pub const ICON_DESIGN_WIDTH: f32 = 64.0;
@@ -180,6 +180,8 @@ pub struct FolderTile {
     metrics: FolderTileMetrics,
     icon: FolderIconView,
     label_style: OutlinedTextStyle,
+    pressed: bool,
+    on_click: Option<Box<dyn FnMut()>>,
 }
 
 impl FolderTile {
@@ -200,7 +202,16 @@ impl FolderTile {
             metrics,
             icon: FolderIconView::from_folder(folder),
             label_style,
+            pressed: false,
+            on_click: None,
         }
+    }
+
+    /// Registers a callback fired when the user clicks this tile with the left
+    /// mouse button.
+    pub fn with_on_click(mut self, callback: impl FnMut() + 'static) -> Self {
+        self.on_click = Some(Box::new(callback));
+        self
     }
 
     /// Window dimensions in DIPs (`FolderTileMetrics::window_width` x
@@ -228,6 +239,31 @@ impl WindowHandler for FolderTile {
 
         self.icon.paint(canvas, rects.icon_rect);
         canvas.draw_outlined_text(&self.name, rects.label_rect, &self.label_style);
+    }
+
+    fn mouse_down(&mut self, _ctx: &WindowContext, button: MouseButton, _x: f32, _y: f32) {
+        if button == MouseButton::Left {
+            self.pressed = true;
+        }
+    }
+
+    fn mouse_up(&mut self, _ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
+        if button == MouseButton::Left && self.pressed {
+            self.pressed = false;
+            let b = self.layout_rects().box_rect;
+            if x >= b.left
+                && x <= b.right
+                && y >= b.top
+                && y <= b.bottom
+                && let Some(on_click) = self.on_click.as_mut()
+            {
+                on_click();
+            }
+        }
+    }
+
+    fn mouse_leave(&mut self, _ctx: &WindowContext) {
+        self.pressed = false;
     }
 }
 

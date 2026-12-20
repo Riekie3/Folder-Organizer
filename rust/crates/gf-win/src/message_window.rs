@@ -15,8 +15,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HCURSOR, HICON,
     MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY,
-    WNDCLASS_STYLES, WNDCLASSEXW,
+    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_DESTROY, WNDCLASS_STYLES, WNDCLASSEXW,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -102,6 +102,16 @@ impl Drop for MessageWindow {
 
 /// Runs the UI thread's message loop until `WM_QUIT` and returns its exit code.
 pub fn run_message_loop() -> i32 {
+    run_message_loop_with(HWND::default(), |_, _, _| {})
+}
+
+/// Runs the UI thread's message loop until `WM_QUIT`, routing posted `WM_APP..`
+/// messages addressed to `dispatch_target` to `on_app_message` outside any
+/// window procedure.
+pub fn run_message_loop_with(
+    dispatch_target: HWND,
+    mut on_app_message: impl FnMut(u32, WPARAM, LPARAM),
+) -> i32 {
     let mut message = MSG::default();
     loop {
         // SAFETY: `message` is a valid MSG buffer; zero filters retrieve every message.
@@ -112,12 +122,26 @@ pub fn run_message_loop() -> i32 {
         if result.0 == -1 {
             return -1;
         }
+        if !dispatch_target.0.is_null()
+            && message.hwnd == dispatch_target
+            && (WM_APP..=0xBFFF).contains(&message.message)
+        {
+            on_app_message(message.message, message.wParam, message.lParam);
+            continue;
+        }
         // SAFETY: GetMessageW returned a message, so it is safe to translate and dispatch it.
         unsafe {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
+}
+
+/// Posts a message asynchronously to `hwnd`'s message queue (safe to call from
+/// any thread, including worker threads and window-procedure callbacks).
+pub fn post_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<()> {
+    // SAFETY: PostMessageW enqueues the message without blocking or retaining pointers.
+    unsafe { PostMessageW(Some(hwnd), msg, wparam, lparam) }
 }
 
 /// Drains the messages currently queued for the calling thread, dispatching

@@ -13,10 +13,14 @@ use std::mem::size_of;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use gf_core::layout::RectInt;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint,
 };
+
+use crate::capture;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT,
     GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
@@ -278,6 +282,29 @@ pub fn move_owned(hwnd: HWND, x: i32, y: i32) {
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         )
     };
+}
+
+/// Returns `(work_area, monitor_bounds, dpi_scale)` for the monitor nearest
+/// `anchor`'s centre, matching `FolderPopup.Monitor()` + `Win32.MonitorInfo`.
+pub fn monitor_for_rect(anchor: RectInt) -> (RectInt, RectInt, f64) {
+    let center = POINT {
+        x: anchor.left + anchor.width / 2,
+        y: anchor.top + anchor.height / 2,
+    };
+    // SAFETY: `MONITOR_DEFAULTTONEAREST` always returns a valid monitor handle.
+    let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    // SAFETY: `info.cbSize` is initialized and `info` is a valid out pointer.
+    let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
+    let to_rect_int = |r: RECT| RectInt::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    (
+        to_rect_int(info.rcWork),
+        to_rect_int(info.rcMonitor),
+        capture::monitor_scale(monitor),
+    )
 }
 
 /// The primary monitor's work area in physical pixels (`Win32.PrimaryWorkArea`).

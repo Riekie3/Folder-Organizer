@@ -14,12 +14,14 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_MATRIX,
-    DWRITE_MEASURING_MODE, DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GLYPH_RUN,
+    DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX,
+    DWRITE_MEASURING_MODE, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_UNDERLINE,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
-    IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteTextFormat, IDWriteTextLayout,
-    IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteFontCollection, IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteTextFormat,
+    IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
 };
 use windows::core::{BOOL, IUnknown, Interface, PCWSTR, Ref, Result, implement, w};
 
@@ -28,6 +30,49 @@ use crate::graphics::{Color, Transform2D};
 /// Body font from `Themes/Tokens.xaml` and `UI/OutlinedText.cs`.
 pub const BODY_FONT_PRIMARY: &str = "Segoe UI Variable Text";
 pub const BODY_FONT_FALLBACK: &str = "Segoe UI";
+
+/// Display font from `Themes/Tokens.xaml`.
+pub const DISPLAY_FONT_PRIMARY: &str = "Segoe UI Variable Display";
+
+/// Horizontal alignment for [`TextStyle`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+}
+
+/// Style options for [`crate::graphics::Canvas::draw_text`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle {
+    pub font_size: f32,
+    pub semi_bold: bool,
+    pub display_font: bool,
+    pub color: Color,
+    pub align: TextAlign,
+    pub vertical_center: bool,
+    pub wrap: bool,
+    /// Optional explicit uniform line height in DIPs (matching WPF `BlockLineHeight`).
+    pub line_height: Option<f32>,
+    /// Subtle drop shadow matching `ShadowText` (`Opacity` 0.6, `ShadowDepth` 1) when > 0.
+    pub shadow_opacity: f32,
+}
+
+impl TextStyle {
+    pub fn body(font_size: f32, color: Color) -> Self {
+        Self {
+            font_size,
+            semi_bold: false,
+            display_font: false,
+            color,
+            align: TextAlign::Left,
+            vertical_center: false,
+            wrap: false,
+            line_height: None,
+            shadow_opacity: 0.0,
+        }
+    }
+}
 
 /// Styling parameters for [`crate::graphics::Canvas::draw_outlined_text`],
 /// matching `OutlinedText` plus `FolderTile`'s `LabelShadow`.
@@ -83,9 +128,9 @@ pub(crate) fn create_dwrite_factory() -> Result<IDWriteFactory> {
     unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
 }
 
-/// Picks `Segoe UI Variable Text` when installed on this Windows version,
-/// otherwise falls back to `Segoe UI` (matching `OutlinedText.cs`).
-pub(crate) fn body_font_family(dwrite: &IDWriteFactory) -> PCWSTR {
+/// Picks `primary` when installed on this Windows version, otherwise falls
+/// back to `Segoe UI`.
+pub(crate) fn resolve_font_family(dwrite: &IDWriteFactory, primary: PCWSTR) -> PCWSTR {
     let mut collection: Option<IDWriteFontCollection> = None;
     // SAFETY: `collection` is a valid out pointer for the system font collection.
     if unsafe { dwrite.GetSystemFontCollection(&mut collection, false) }.is_ok()
@@ -94,16 +139,124 @@ pub(crate) fn body_font_family(dwrite: &IDWriteFactory) -> PCWSTR {
         let mut index = 0u32;
         let mut exists = BOOL::from(false);
         // SAFETY: static wide string and valid stack out pointers.
-        if unsafe {
-            collection.FindFamilyName(w!("Segoe UI Variable Text"), &mut index, &mut exists)
-        }
-        .is_ok()
+        if unsafe { collection.FindFamilyName(primary, &mut index, &mut exists) }.is_ok()
             && exists.as_bool()
         {
-            return w!("Segoe UI Variable Text");
+            return primary;
         }
     }
     w!("Segoe UI")
+}
+
+/// Picks `Segoe UI Variable Text` when installed on this Windows version,
+/// otherwise falls back to `Segoe UI` (matching `OutlinedText.cs`).
+pub(crate) fn body_font_family(dwrite: &IDWriteFactory) -> PCWSTR {
+    resolve_font_family(dwrite, w!("Segoe UI Variable Text"))
+}
+
+/// Draws plain or shadowed DirectWrite text inside `(left, top, width, height)`
+/// with optional word wrapping, uniform line height, and character-ellipsis trimming.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_text_in_rect(
+    dwrite: &IDWriteFactory,
+    target: &ID2D1DCRenderTarget,
+    text: &str,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    style: &TextStyle,
+) -> Result<()> {
+    if text.is_empty() || width <= 0.0 || height <= 0.0 || style.color.a <= 0.0 {
+        return Ok(());
+    }
+    let family = if style.display_font {
+        resolve_font_family(dwrite, w!("Segoe UI Variable Display"))
+    } else {
+        body_font_family(dwrite)
+    };
+    let weight = if style.semi_bold {
+        DWRITE_FONT_WEIGHT_SEMI_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
+    // SAFETY: static wide strings; None selects the system font collection.
+    let format: IDWriteTextFormat = unsafe {
+        dwrite.CreateTextFormat(
+            family,
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            style.font_size.max(1.0),
+            w!(""),
+        )
+    }?;
+    // SAFETY: configuring layout alignment, wrapping, line spacing, and trimming.
+    unsafe {
+        format.SetWordWrapping(if style.wrap {
+            DWRITE_WORD_WRAPPING_WRAP
+        } else {
+            DWRITE_WORD_WRAPPING_NO_WRAP
+        })?;
+        format.SetTextAlignment(match style.align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        })?;
+        format.SetParagraphAlignment(if style.vertical_center {
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        } else {
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+        })?;
+        if let Some(line_h) = style.line_height {
+            let baseline = (line_h * 0.8).max(1.0);
+            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline)?;
+        }
+        let ellipsis = dwrite.CreateEllipsisTrimmingSign(&format)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        format.SetTrimming(&trimming, &ellipsis)?;
+    }
+
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `utf16` lives for the call; DirectWrite copies the text.
+    let layout =
+        unsafe { dwrite.CreateTextLayout(&utf16, &format, width.max(1.0), height.max(1.0)) }?;
+
+    if style.shadow_opacity > 0.0 {
+        let shadow_color = Color::BLACK.with_alpha(style.shadow_opacity).to_d2d();
+        // SAFETY: `shadow_color` lives for the call.
+        let shadow_brush = unsafe { target.CreateSolidColorBrush(&shadow_color, None) }?;
+        // SAFETY: draws subtle downward drop shadow matching ShadowText.
+        unsafe {
+            target.DrawTextLayout(
+                Vector2 {
+                    x: left,
+                    y: top + 1.0,
+                },
+                &layout,
+                &shadow_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+    }
+
+    let fill_color = style.color.to_d2d();
+    // SAFETY: `fill_color` lives for the call.
+    let fill_brush = unsafe { target.CreateSolidColorBrush(&fill_color, None) }?;
+    // SAFETY: `layout` and `fill_brush` are live on this UI thread.
+    unsafe {
+        target.DrawTextLayout(
+            Vector2 { x: left, y: top },
+            &layout,
+            &fill_brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+        );
+    }
+    Ok(())
 }
 
 /// Creates a single-line, character-ellipsis-trimmed text layout sized to

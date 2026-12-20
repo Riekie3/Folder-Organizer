@@ -1,9 +1,11 @@
 //! GlassFolders application entry point for the Rust rebuild.
 //!
-//! R2.1–R2.4: one UI thread in a single-threaded COM apartment, one hidden
+//! R2.1–R2.7: one UI thread in a single-threaded COM apartment, one hidden
 //! message window, a Win32 message loop that exits cleanly on `WM_QUIT`,
-//! diagnostic logging in the build identity's log folder, and the prototype
-//! "Work" folder tile hosted on the desktop layer through `ProgmanOwnedHost`.
+//! diagnostic logging in the build identity's log folder, the prototype
+//! "Work" folder tile hosted on the desktop layer through `ProgmanOwnedHost`,
+//! and clicking the tile opens the glass `FolderPopup` placed via
+//! `PopupPlacement`.
 //!
 //! The manifest (PerMonitorV2 DPI) and the app icon are embedded by
 //! `build.rs` from `app.rc`. Release builds use the Windows GUI subsystem
@@ -14,21 +16,33 @@
 
 mod args;
 mod desktop;
+mod popup;
 mod tile;
 
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use args::CommandLine;
 use desktop::{DesktopHost, DesktopSurface, ProgmanOwnedHost};
 use gf_core::config::{AppPaths, ConfigurationManager};
-use gf_core::layout::FolderTileMetrics;
+use gf_core::layout::{FolderTileMetrics, RectInt};
 use gf_core::log::DiagnosticService;
-use gf_core::model::FolderDef;
+use gf_core::model::{FolderDef, GlassAppearance};
+use gf_core::popup::PopupGrid;
+use gf_ui::window::LayeredWindow;
 use gf_win::clock::LocalTimeClock;
 use gf_win::com::ComApartment;
 use gf_win::desktop::primary_work_area;
-use gf_win::message_window::{ConsoleCloseHandler, MessageWindow, run_message_loop};
+use gf_win::message_window::{
+    ConsoleCloseHandler, MessageWindow, post_message, run_message_loop_with,
+};
+use popup::FolderPopup;
 use tile::{FALLBACK_CELL_HEIGHT_DIP, FALLBACK_CELL_WIDTH_DIP, FolderTile};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+const WM_APP_TILE_CLICKED: u32 = WM_APP + 0x10;
+const WM_APP_POPUP_CLOSE: u32 = WM_APP + 0x11;
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -81,12 +95,76 @@ fn run_ui(paths: &AppPaths, log: &DiagnosticService) -> Result<u8, String> {
         }
     };
 
+    let config = ConfigurationManager::new(Some(paths.base_app_data_dir()));
+    let settings = config.load_settings();
+    let work_folder = select_work_folder(&config);
+    let grid = PopupGrid::from_settings(&settings);
+    let appearance = GlassAppearance::from_settings(&settings);
+
     let mut host = ProgmanOwnedHost::new();
-    let mut tile_surface = create_prototype_work_tile(&mut host, paths, log);
+    let mut tile_surface = create_prototype_work_tile(&mut host, &work_folder, window.hwnd(), log);
+    let mut active_popup: Option<LayeredWindow> = None;
+    let mut last_popup_closed: Option<Instant> = None;
 
     log.log_info("Hidden message window created; entering the message loop");
-    let code = run_message_loop();
+    let dispatch_hwnd = window.hwnd();
+    let code = run_message_loop_with(dispatch_hwnd, |msg, _wparam, _lparam| match msg {
+        WM_APP_TILE_CLICKED => {
+            if active_popup.take().is_some() {
+                last_popup_closed = Some(Instant::now());
+                return;
+            }
+            if last_popup_closed.is_some_and(|closed| closed.elapsed() < Duration::from_millis(250))
+            {
+                return;
+            }
+            let Some(surface) = tile_surface.as_ref() else {
+                return;
+            };
+            let rect = surface.screen_rect();
+            let anchor = RectInt::new(
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+            let close_hwnd = dispatch_hwnd;
+            match FolderPopup::open(
+                work_folder.clone(),
+                grid,
+                appearance,
+                anchor,
+                move || {
+                    let _ = post_message(close_hwnd, WM_APP_POPUP_CLOSE, WPARAM(0), LPARAM(0));
+                },
+                |item| {
+                    // Launch wiring lands in R2.9; popup already closes itself.
+                    let _ = item;
+                },
+            ) {
+                Ok(popup_window) => {
+                    log.log_info(&format!(
+                        "Opened prototype popup for '{}'",
+                        work_folder.name
+                    ));
+                    active_popup = Some(popup_window);
+                }
+                Err(error) => {
+                    log.log_error(
+                        &format!("Could not open popup for '{}'", work_folder.name),
+                        Some(&error.to_string()),
+                    );
+                }
+            }
+        }
+        WM_APP_POPUP_CLOSE if active_popup.take().is_some() => {
+            last_popup_closed = Some(Instant::now());
+            log.log_info("Closed prototype popup");
+        }
+        _ => {}
+    });
 
+    drop(active_popup);
     if let Some(surface) = tile_surface.as_mut() {
         surface.dispose();
     }
@@ -98,11 +176,11 @@ fn run_ui(paths: &AppPaths, log: &DiagnosticService) -> Result<u8, String> {
     Ok(u8::try_from(code).unwrap_or(1))
 }
 
-/// Loads the "Work" folder from the dev data folder and hosts its tile on the
-/// desktop layer when Explorer is running.
+/// Hosts the "Work" folder tile on the desktop layer when Explorer is running.
 fn create_prototype_work_tile(
     host: &mut ProgmanOwnedHost,
-    paths: &AppPaths,
+    folder: &FolderDef,
+    dispatch_hwnd: HWND,
     log: &DiagnosticService,
 ) -> Option<DesktopSurface> {
     if !host.refresh_desktop() {
@@ -113,15 +191,15 @@ fn create_prototype_work_tile(
         return None;
     }
 
-    let config = ConfigurationManager::new(Some(paths.base_app_data_dir()));
-    let folder = select_work_folder(&config);
     FolderTileMetrics::set_desktop_icon_size(48.0);
     let metrics = FolderTileMetrics::for_folder_size(
         folder.size,
         FALLBACK_CELL_WIDTH_DIP,
         FALLBACK_CELL_HEIGHT_DIP,
     );
-    let tile = FolderTile::new(&folder, metrics);
+    let tile = FolderTile::new(folder, metrics).with_on_click(move || {
+        let _ = post_message(dispatch_hwnd, WM_APP_TILE_CLICKED, WPARAM(0), LPARAM(0));
+    });
     let size_dips = tile.window_size_dips();
 
     let work_area = primary_work_area();

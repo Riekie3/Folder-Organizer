@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Gdi::HDC;
 use windows::core::{Interface, Result};
 
 use crate::geometry::PathData;
-use crate::text::{self, OutlinedTextStyle};
+use crate::text::{self, OutlinedTextStyle, TextStyle};
 
 /// A straight-alpha RGBA colour in the range `0.0..=1.0`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -531,6 +531,21 @@ impl<'a> Canvas<'a> {
             self.target
                 .DrawGeometry(&geometry, &d2d_brush, stroke_width, style.as_ref());
         }
+    }
+
+    /// Draws DirectWrite text inside `bounds` with optional wrapping, alignment,
+    /// ellipsis trimming, and drop shadow.
+    pub fn draw_text(&mut self, text: &str, bounds: Rect, style: &TextStyle) {
+        let _ = text::draw_text_in_rect(
+            self.dwrite,
+            self.target,
+            text,
+            bounds.left,
+            bounds.top,
+            bounds.width(),
+            bounds.height(),
+            style,
+        );
     }
 
     /// Draws single-line outlined text centred horizontally inside `bounds`
