@@ -17,13 +17,13 @@ use gf_core::layout::RectInt;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint,
+    MonitorFromPoint, MonitorFromWindow,
 };
 
 use crate::capture;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT,
-    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextW, HWND_BOTTOM, IsWindow, IsWindowVisible, MA_NOACTIVATE, PostMessageW,
     SIZE_MINIMIZED, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_APP,
@@ -293,6 +293,41 @@ pub fn monitor_for_rect(anchor: RectInt) -> (RectInt, RectInt, f64) {
     };
     // SAFETY: `MONITOR_DEFAULTTONEAREST` always returns a valid monitor handle.
     let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    // SAFETY: `info.cbSize` is initialized and `info` is a valid out pointer.
+    let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
+    let to_rect_int = |r: RECT| RectInt::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    (
+        to_rect_int(info.rcWork),
+        to_rect_int(info.rcMonitor),
+        capture::monitor_scale(monitor),
+    )
+}
+
+/// Returns `(work_area, monitor_bounds, dpi_scale)` for the owner's monitor,
+/// or the monitor currently holding the pointer, falling back to the primary
+/// monitor (ports `GlassWindow.TargetMonitor`).
+pub fn monitor_for_window_or_cursor(owner: Option<HWND>) -> (RectInt, RectInt, f64) {
+    let monitor = if let Some(hwnd) = owner
+        && !hwnd.0.is_null()
+        && is_window(hwnd)
+    {
+        // SAFETY: `hwnd` is verified live; MONITOR_DEFAULTTONEAREST always succeeds.
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+    } else {
+        let mut cursor = POINT::default();
+        // SAFETY: `cursor` is a valid out pointer; falls back to primary on failure.
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+            // SAFETY: MONITOR_DEFAULTTONEAREST always returns a valid monitor.
+            unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) }
+        } else {
+            // SAFETY: MONITOR_DEFAULTTOPRIMARY always returns the primary monitor.
+            unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+        }
+    };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..MONITORINFO::default()
