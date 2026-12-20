@@ -10,7 +10,7 @@ use std::mem::size_of;
 use std::ptr;
 
 use gf_core::layout::RectInt;
-use windows::Win32::Foundation::{ERROR_SUCCESS, POINT};
+use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, POINT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, HMONITOR,
@@ -174,6 +174,53 @@ pub fn is_high_contrast() -> bool {
     }
 }
 
+/// True when Windows' "Choose your mode" for apps is set to Light
+/// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`).
+/// Matches `AppearanceService.WindowsAppsUseLightTheme`: returns `false` (Dark)
+/// when the key or value is absent or unreadable.
+pub fn apps_use_light_theme() -> bool {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: static wide strings and stack out buffers; RegGetValueW never
+    // retains any pointers.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    status == ERROR_SUCCESS && value != 0
+}
+
+/// Reads the optional wide-string area name carried in `WM_SETTINGCHANGE`'s
+/// `lparam` (for example `"ImmersiveColorSet"`).
+///
+/// # Safety
+/// Must only be called synchronously during `WM_SETTINGCHANGE` with the
+/// `lparam` supplied by Windows.
+pub unsafe fn setting_change_name(lparam: LPARAM) -> Option<String> {
+    if lparam.0 == 0 {
+        return None;
+    }
+    let ptr = lparam.0 as *const u16;
+    let mut len = 0usize;
+    // SAFETY: Windows guarantees a null-terminated UTF-16 string in lParam for
+    // WM_SETTINGCHANGE; capped at 256 code units as a defensive bound.
+    unsafe {
+        while len < 256 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+            ptr, len,
+        )))
+    }
+}
+
 /// True when Windows transparency effects are enabled in Personalize settings.
 /// Matches `BackdropSnapshot.IsTransparencyEnabled`: returns `true` if the key
 /// or value is absent or unreadable.
@@ -262,5 +309,16 @@ mod tests {
         // Smoke-check the system setting queries don't panic.
         let _ = is_high_contrast();
         let _ = is_transparency_enabled();
+        let _ = apps_use_light_theme();
+    }
+
+    #[test]
+    fn setting_change_name_decodes_null_and_wide_strings() {
+        // SAFETY: LPARAM(0) is never dereferenced.
+        assert_eq!(unsafe { setting_change_name(LPARAM(0)) }, None);
+        let wide: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+        // SAFETY: `wide` is null-terminated and lives across the call.
+        let decoded = unsafe { setting_change_name(LPARAM(wide.as_ptr() as isize)) };
+        assert_eq!(decoded.as_deref(), Some("ImmersiveColorSet"));
     }
 }
