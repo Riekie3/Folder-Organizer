@@ -91,6 +91,9 @@ const WM_APP_TILE_DRAG_MOVE: u32 = WM_APP + 0x1D;
 const WM_APP_TILE_DRAG_END: u32 = WM_APP + 0x1E;
 const WM_APP_TILE_CONTEXT_MENU: u32 = WM_APP + 0x1F;
 const WM_APP_POPUP_REORDER: u32 = WM_APP + 0x20;
+const WM_APP_POPUP_DROP_ENTER: u32 = WM_APP + 0x21;
+const WM_APP_POPUP_DROP_LEAVE: u32 = WM_APP + 0x22;
+const WM_APP_POPUP_FILES_DROPPED: u32 = WM_APP + 0x23;
 
 const MENU_CMD_OPEN: u32 = 1;
 const MENU_CMD_SIZE_SMALL: u32 = 10;
@@ -102,6 +105,15 @@ const MENU_CMD_MOVE_MONITOR_BASE: u32 = 1000;
 type PendingDrops = Arc<Mutex<Vec<(usize, Vec<PathBuf>)>>>;
 type PendingTilePoint = Arc<Mutex<Option<(usize, i32, i32)>>>;
 type PendingReorders = Arc<Mutex<Vec<(String, usize, usize)>>>;
+type PendingPopupDrops = Arc<Mutex<Vec<Vec<PathBuf>>>>;
+
+/// Open popup state: `_drop_reg` is declared before `window` so `RevokeDragDrop`
+/// runs while the popup HWND is still alive.
+struct ActivePopup {
+    tile_index: usize,
+    _drop_reg: Option<FileDropRegistration>,
+    window: LayeredWindow,
+}
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -275,6 +287,7 @@ fn run_ui(
     let pending_drag_end: PendingTilePoint = Arc::new(Mutex::new(None));
     let pending_context_menu: PendingTilePoint = Arc::new(Mutex::new(None));
     let pending_reorders: PendingReorders = Arc::new(Mutex::new(Vec::new()));
+    let pending_popup_drops: PendingPopupDrops = Arc::new(Mutex::new(Vec::new()));
 
     let layout_path = paths
         .base_app_data_dir()
@@ -333,23 +346,23 @@ fn run_ui(
         watcher.watch(desktop.progman);
     }
     let mut recovery = ExplorerRecoveryDriver::new(Arc::clone(&log), Some(dispatch_hwnd), None);
-    let mut active_popup: Option<(usize, LayeredWindow)> = None;
+    let mut active_popup: Option<ActivePopup> = None;
     let mut last_popup_closed: Option<(usize, Instant)> = None;
 
     log.log_info("Hidden message window created; entering the message loop");
     let code = run_message_loop_with(dispatch_hwnd, |msg, wparam, _lparam| match msg {
         WM_APP_TILE_CLICKED => {
             let index = wparam.0;
-            if let Some((open_idx, popup_window)) = active_popup.as_ref() {
-                if *open_idx == index {
-                    let _ = popup_window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
+            if let Some(open) = active_popup.as_ref() {
+                if open.tile_index == index {
+                    let _ = open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
                         p.dismiss(ctx);
                     });
                     return;
                 }
-                if let Some((old_idx, _)) = active_popup.take() {
-                    set_tile_open(&tile_surfaces, old_idx, false);
-                    last_popup_closed = Some((old_idx, Instant::now()));
+                if let Some(old) = active_popup.take() {
+                    set_tile_open(&tile_surfaces, old.tile_index, false);
+                    last_popup_closed = Some((old.tile_index, Instant::now()));
                 }
             }
             if last_popup_closed.is_some_and(|(last_idx, closed)| {
@@ -425,8 +438,47 @@ fn run_ui(
                             Arc::clone(&pending_icons),
                         );
                     }
+                    let drop_hwnd_raw = dispatch_hwnd.0 as usize;
+                    let drop_queue = Arc::clone(&pending_popup_drops);
+                    let drop_reg = register_file_drop(popup_window.hwnd(), move |event| {
+                        let target_hwnd = HWND(drop_hwnd_raw as *mut core::ffi::c_void);
+                        match event {
+                            FileDropEvent::DragEnter => {
+                                let _ = post_message(
+                                    target_hwnd,
+                                    WM_APP_POPUP_DROP_ENTER,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            FileDropEvent::DragLeave => {
+                                let _ = post_message(
+                                    target_hwnd,
+                                    WM_APP_POPUP_DROP_LEAVE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            FileDropEvent::DropFiles(paths) => {
+                                if let Ok(mut guard) = drop_queue.lock() {
+                                    guard.push(paths);
+                                }
+                                let _ = post_message(
+                                    target_hwnd,
+                                    WM_APP_POPUP_FILES_DROPPED,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    })
+                    .ok();
                     log.log_info(&format!("Opened prototype popup for '{}'", folder.name));
-                    active_popup = Some((index, popup_window));
+                    active_popup = Some(ActivePopup {
+                        tile_index: index,
+                        _drop_reg: drop_reg,
+                        window: popup_window,
+                    });
                 }
                 Err(error) => {
                     log.log_error(
@@ -446,19 +498,19 @@ fn run_ui(
             }
             for loaded in batch {
                 icon_cache.remember(loaded.memory_key, loaded.icon.clone());
-                if let Some((_, popup_window)) = active_popup.as_ref() {
-                    let _ = popup_window.with_handler::<FolderPopup, _>(|p| {
+                if let Some(open) = active_popup.as_ref() {
+                    let _ = open.window.with_handler::<FolderPopup, _>(|p| {
                         p.set_item_icon(loaded.item_id, loaded.icon);
                     });
                 }
             }
-            if let Some((_, popup_window)) = active_popup.as_ref() {
-                popup_window.invalidate();
+            if let Some(open) = active_popup.as_ref() {
+                open.window.invalidate();
             }
         }
         WM_APP_POPUP_CLOSE => {
-            if let Some((open_idx, _)) = active_popup.take() {
-                set_tile_open(&tile_surfaces, open_idx, false);
+            if let Some(old) = active_popup.take() {
+                set_tile_open(&tile_surfaces, old.tile_index, false);
                 last_popup_closed = Some((wparam.0, Instant::now()));
                 log.log_info("Closed prototype popup");
             }
@@ -473,6 +525,84 @@ fn run_ui(
                     log.log_info(&format!(
                         "Reordered item in folder '{folder_id}' from {from} to {to}"
                     ));
+                }
+            }
+        }
+        WM_APP_POPUP_DROP_ENTER => {
+            if let Some(open) = active_popup.as_ref() {
+                let _ = open
+                    .window
+                    .with_handler_ctx::<FolderPopup, _>(|p, ctx| p.set_file_drag_over(true, ctx));
+            }
+        }
+        WM_APP_POPUP_DROP_LEAVE => {
+            if let Some(open) = active_popup.as_ref() {
+                let _ = open
+                    .window
+                    .with_handler_ctx::<FolderPopup, _>(|p, ctx| p.set_file_drag_over(false, ctx));
+            }
+        }
+        WM_APP_POPUP_FILES_DROPPED => {
+            let batches: Vec<Vec<PathBuf>> = pending_popup_drops
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            if let Some(open) = active_popup.as_ref() {
+                let _ = open
+                    .window
+                    .with_handler_ctx::<FolderPopup, _>(|p, ctx| p.set_file_drag_over(false, ctx));
+                if let Some(surface) = tile_surfaces.get(open.tile_index) {
+                    let folder_id = surface.id().to_owned();
+                    let mut added = Vec::new();
+                    for paths in batches {
+                        for path in paths {
+                            let item = folder_item_from_path(&path);
+                            if folder_manager.add_item(&folder_id, item.clone()) {
+                                added.push(item);
+                            }
+                        }
+                    }
+                    if !added.is_empty()
+                        && let Some(updated) = folder_manager.get_folder(&folder_id).cloned()
+                    {
+                        let _ = open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
+                            p.refresh_folder(updated.clone(), ctx);
+                        });
+                        let dpi_scale = f64::from(open.window.dpi().max(96)) / 96.0;
+                        let icon_px = (appearance.icon_size * dpi_scale).round().max(16.0) as u32;
+                        let mut missing = Vec::new();
+                        for item in &added {
+                            if let Some(icon) = icon_cache.try_get_cached(item, icon_px) {
+                                let _ = open.window.with_handler::<FolderPopup, _>(|p| {
+                                    p.set_item_icon(item.id.clone(), icon);
+                                });
+                            } else {
+                                missing.push(item.clone());
+                            }
+                        }
+                        if !missing.is_empty() {
+                            icon_cache.load_missing(
+                                missing,
+                                icon_px,
+                                dispatch_hwnd,
+                                WM_APP_ICON_READY,
+                                Arc::clone(&pending_icons),
+                            );
+                        }
+                        open.window.invalidate();
+                        if let Some(win) = surface.window() {
+                            let _ = win.with_handler::<FolderTile, _>(|tile| {
+                                let m = tile.metrics();
+                                tile.apply(&updated, m, settings.show_item_count);
+                            });
+                            win.invalidate();
+                        }
+                        log.log_info(&format!(
+                            "Dropped {} files into open popup '{}'",
+                            added.len(),
+                            updated.name
+                        ));
+                    }
                 }
             }
         }
@@ -497,13 +627,20 @@ fn run_ui(
                     let item = folder_item_from_path(&path);
                     let _ = folder_manager.add_item(&folder_id, item);
                 }
-                if let Some(updated) = folder_manager.get_folder(&folder_id) {
+                if let Some(updated) = folder_manager.get_folder(&folder_id).cloned() {
                     if let Some(win) = surface.window() {
                         let _ = win.with_handler::<FolderTile, _>(|tile| {
                             let m = tile.metrics();
-                            tile.apply(updated, m, settings.show_item_count);
+                            tile.apply(&updated, m, settings.show_item_count);
                         });
                         win.invalidate();
+                    }
+                    if let Some(open) = active_popup.as_ref()
+                        && open.tile_index == index
+                    {
+                        let _ = open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
+                            p.refresh_folder(updated.clone(), ctx);
+                        });
                     }
                     log.log_info(&format!(
                         "Dropped {count} files into folder '{}'",
@@ -766,8 +903,8 @@ fn run_ui(
             }
         }
         WM_APP_SHELL_LOST => {
-            if let Some((open_idx, _)) = active_popup.take() {
-                set_tile_open(&tile_surfaces, open_idx, false);
+            if let Some(old) = active_popup.take() {
+                set_tile_open(&tile_surfaces, old.tile_index, false);
             }
             recovery.notify_shell_lost();
         }

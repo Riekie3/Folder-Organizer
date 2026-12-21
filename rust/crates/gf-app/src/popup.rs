@@ -390,6 +390,22 @@ impl PopupGeometry {
         Rect::from_xywh(left, top, width, height)
     }
 
+    /// Design-space rectangle of the centered `"Add items…"` `PopupGlassButton`
+    /// shown when the folder is empty (`FolderPopup.xaml` lines 133–140).
+    pub fn empty_add_button_design_rect(&self) -> Rect {
+        let grid_top = (PopupMetrics::HEADER_HEIGHT + PopupMetrics::GRID_TOP_GAP) as f32;
+        let grid_h = self.visible_rows.max(1) as f32 * PopupMetrics::CELL_HEIGHT as f32;
+        let center_y = grid_top + (grid_h - 118.0) / 2.0;
+        let btn_w = 148.0f32;
+        let btn_h = 38.0f32;
+        Rect::from_xywh(
+            (self.design_width - btn_w) * 0.5,
+            center_y + 80.0,
+            btn_w,
+            btn_h,
+        )
+    }
+
     /// Converts window DIPs `(x, y)` to `PopupMetrics` design-space coordinates,
     /// returning `None` if outside the card.
     pub fn dip_to_design(&self, x: f32, y: f32) -> Option<(f32, f32)> {
@@ -518,6 +534,9 @@ pub struct FolderPopup {
     focused_item: Option<usize>,
     hovered_dot: Option<usize>,
     pressed_dot: Option<usize>,
+    hovered_empty_add: bool,
+    pressed_empty_add: bool,
+    file_drag_over: bool,
     is_showing_dialog: bool,
     closing_signaled: bool,
     on_close: Option<Box<dyn FnMut()>>,
@@ -592,6 +611,9 @@ impl FolderPopup {
             focused_item: None,
             hovered_dot: None,
             pressed_dot: None,
+            hovered_empty_add: false,
+            pressed_empty_add: false,
+            file_drag_over: false,
             is_showing_dialog: false,
             closing_signaled: false,
             on_close: None,
@@ -1339,8 +1361,37 @@ impl FolderPopup {
         self.reflow_current.clear();
     }
 
+    /// Replaces the popup's folder snapshot (e.g. after files are dropped from
+    /// Explorer or items are added/removed), clamping page/expand state and
+    /// smoothly adjusting card height (`FolderPopup.RefreshItems`).
+    pub fn refresh_folder(&mut self, folder: FolderDef, ctx: &WindowContext) {
+        self.folder = folder;
+        self.header_icon = FolderIconView::from_folder(&self.folder);
+        if !self.can_expand() {
+            self.expanded = false;
+        }
+        self.current_page = PopupPaging::clamp_page(
+            self.current_page,
+            self.folder.items.len() as i32,
+            self.active_grid().page_size(),
+        );
+        self.hovered_item = None;
+        self.pressed_item = None;
+        self.hovered_empty_add = false;
+        self.pressed_empty_add = false;
+        self.apply_layout_change(true, ctx);
+    }
+
+    /// Highlights the popup grid while external Explorer files are dragged over it.
+    pub fn set_file_drag_over(&mut self, active: bool, ctx: &WindowContext) {
+        if self.file_drag_over != active {
+            self.file_drag_over = active;
+            ctx.invalidate();
+        }
+    }
+
     /// Registers a callback invoked when the user chooses "Add items…" from
-    /// the header "…" menu or card context menu.
+    /// the header "…" menu, card context menu, or empty-state button.
     #[allow(dead_code)] // Wired in Phase 6 pickers and tests.
     pub fn with_on_add_items(mut self, callback: impl FnMut() + 'static) -> Self {
         self.on_add_items = Some(Box::new(callback));
@@ -1485,6 +1536,9 @@ impl FolderPopup {
             drag_item_id: None,
             drop_marker: None,
             reflow_offsets: &self.reflow_current,
+            hovered_empty_add: self.hovered_empty_add,
+            pressed_empty_add: self.pressed_empty_add,
+            file_drag_over: self.file_drag_over,
         };
         let _ = card.paint(canvas, card_rect, card_screen_px, |c, rect| {
             view.paint(c, rect);
@@ -1817,6 +1871,11 @@ impl FolderPopup {
         }
     }
 
+    fn hit_empty_add_button(&self, dx: f32, dy: f32) -> bool {
+        self.folder.items.is_empty()
+            && rect_contains(self.geometry.empty_add_button_design_rect(), dx, dy)
+    }
+
     fn hit_item(&self, dx: f32, dy: f32) -> Option<usize> {
         let count = self.visible_item_count();
         for idx in 0..count {
@@ -1943,6 +2002,9 @@ impl WindowHandler for FolderPopup {
             drag_item_id,
             drop_marker,
             reflow_offsets: &self.reflow_current,
+            hovered_empty_add: self.hovered_empty_add,
+            pressed_empty_add: self.pressed_empty_add,
+            file_drag_over: self.file_drag_over,
         };
         let mut draw_card = |c: &mut Canvas<'_>| {
             if (card_scale - 1.0).abs() > 0.001 {
@@ -1983,7 +2045,8 @@ impl WindowHandler for FolderPopup {
         if let Some((dx, dy)) = self.geometry.dip_to_design(x, y)
             && (self.hit_header_button(dx, dy).is_some()
                 || self.hit_item(dx, dy).is_some()
-                || self.hit_page_dot(dx, dy).is_some())
+                || self.hit_page_dot(dx, dy).is_some()
+                || self.hit_empty_add_button(dx, dy))
         {
             return CursorKind::Hand;
         }
@@ -2007,19 +2070,22 @@ impl WindowHandler for FolderPopup {
             self.begin_drag(idx, down_x, down_y, x, y, ctx);
             return;
         }
-        let (in_header, new_header, new_item, new_dot) = match self.geometry.dip_to_design(x, y) {
-            Some((dx, dy)) => {
-                let in_header = dy >= 0.0 && dy < PopupMetrics::HEADER_HEIGHT as f32;
-                if let Some(btn) = self.hit_header_button(dx, dy) {
-                    (in_header, Some(btn), None, None)
-                } else if let Some(dot) = self.hit_page_dot(dx, dy) {
-                    (in_header, None, None, Some(dot))
-                } else {
-                    (in_header, None, self.hit_item(dx, dy), None)
+        let (in_header, new_header, new_item, new_dot, new_empty_add) =
+            match self.geometry.dip_to_design(x, y) {
+                Some((dx, dy)) => {
+                    let in_header = dy >= 0.0 && dy < PopupMetrics::HEADER_HEIGHT as f32;
+                    if let Some(btn) = self.hit_header_button(dx, dy) {
+                        (in_header, Some(btn), None, None, false)
+                    } else if let Some(dot) = self.hit_page_dot(dx, dy) {
+                        (in_header, None, None, Some(dot), false)
+                    } else if self.hit_empty_add_button(dx, dy) {
+                        (in_header, None, None, None, true)
+                    } else {
+                        (in_header, None, self.hit_item(dx, dy), None, false)
+                    }
                 }
-            }
-            None => (false, None, None, None),
-        };
+                None => (false, None, None, None, false),
+            };
         self.set_header_hovered(in_header, ctx);
         if let Some(pressed) = self.pressed_item
             && new_item != Some(pressed)
@@ -2029,10 +2095,12 @@ impl WindowHandler for FolderPopup {
         if new_header != self.hovered_header
             || new_item != self.hovered_item
             || new_dot != self.hovered_dot
+            || new_empty_add != self.hovered_empty_add
         {
             self.hovered_header = new_header;
             self.hovered_item = new_item;
             self.hovered_dot = new_dot;
+            self.hovered_empty_add = new_empty_add;
             ctx.invalidate();
         }
     }
@@ -2048,6 +2116,8 @@ impl WindowHandler for FolderPopup {
             || self.pressed_item.is_some()
             || self.hovered_dot.is_some()
             || self.pressed_dot.is_some()
+            || self.hovered_empty_add
+            || self.pressed_empty_add
         {
             self.hovered_header = None;
             self.pressed_header = None;
@@ -2055,6 +2125,8 @@ impl WindowHandler for FolderPopup {
             self.pressed_item = None;
             self.hovered_dot = None;
             self.pressed_dot = None;
+            self.hovered_empty_add = false;
+            self.pressed_empty_add = false;
             ctx.invalidate();
         }
     }
@@ -2069,6 +2141,9 @@ impl WindowHandler for FolderPopup {
                 ctx.invalidate();
             } else if let Some(dot) = self.hit_page_dot(dx, dy) {
                 self.pressed_dot = Some(dot);
+                ctx.invalidate();
+            } else if self.hit_empty_add_button(dx, dy) {
+                self.pressed_empty_add = true;
                 ctx.invalidate();
             } else if let Some(idx) = self.hit_item(dx, dy) {
                 self.pressed_item = Some(idx);
@@ -2105,6 +2180,7 @@ impl WindowHandler for FolderPopup {
         let was_header = self.pressed_header.take();
         let was_item = self.pressed_item.take();
         let was_dot = self.pressed_dot.take();
+        let was_empty_add = std::mem::take(&mut self.pressed_empty_add);
         if let Some(idx) = was_item {
             self.set_item_press_scale(idx, false, ctx);
         }
@@ -2113,6 +2189,12 @@ impl WindowHandler for FolderPopup {
         let Some((dx, dy)) = self.geometry.dip_to_design(x, y) else {
             return;
         };
+        if was_empty_add && self.hit_empty_add_button(dx, dy) {
+            if let Some(cb) = self.on_add_items.as_mut() {
+                cb();
+            }
+            return;
+        }
         if let Some(btn) = was_header
             && self.hit_header_button(dx, dy) == Some(btn)
         {
@@ -2364,6 +2446,9 @@ struct PopupContentView<'a> {
     drag_item_id: Option<&'a str>,
     drop_marker: Option<DropMarkerView>,
     reflow_offsets: &'a HashMap<String, (f32, f32)>,
+    hovered_empty_add: bool,
+    pressed_empty_add: bool,
+    file_drag_over: bool,
 }
 
 impl PopupContentView<'_> {
@@ -2481,6 +2566,18 @@ impl PopupContentView<'_> {
     }
 
     fn paint_items(&self, canvas: &mut Canvas<'_>) {
+        if self.file_drag_over {
+            let host = self.geometry.grid_host_design_rect();
+            let ring = Rect::new(
+                host.left + 4.0,
+                host.top + 4.0,
+                host.right - 4.0,
+                host.bottom - 4.0,
+            );
+            canvas.fill_rounded_rect(ring, 24.0, Color::from_rgba8(255, 255, 255, 0x16));
+            canvas.draw_rounded_rect(ring, 24.0, Color::from_rgba8(0x76, 0xDB, 0xFF, 0xA8), 2.0);
+        }
+
         if self.folder.items.is_empty() {
             let grid_top = (PopupMetrics::HEADER_HEIGHT + PopupMetrics::GRID_TOP_GAP) as f32;
             let grid_h = self.geometry.visible_rows as f32 * PopupMetrics::CELL_HEIGHT as f32;
@@ -2492,7 +2589,7 @@ impl PopupContentView<'_> {
                 .with_align(TextAlign::Center)
                 .with_wrap(true)
                 .with_shadow_opacity(0.6);
-            let center_y = grid_top + (grid_h - 60.0) / 2.0;
+            let center_y = grid_top + (grid_h - 118.0) / 2.0;
             canvas.draw_text(
                 "This folder is empty",
                 Rect::from_xywh(24.0, center_y, self.geometry.design_width - 48.0, 32.0),
@@ -2504,10 +2601,25 @@ impl PopupContentView<'_> {
                     24.0,
                     center_y + 34.0,
                     self.geometry.design_width - 48.0,
-                    48.0,
+                    40.0,
                 ),
                 &body_style,
             );
+            let btn = self.geometry.empty_add_button_design_rect();
+            let fill = if self.pressed_empty_add {
+                Color::from_rgba8(255, 255, 255, 0x1E)
+            } else if self.hovered_empty_add {
+                Color::from_rgba8(255, 255, 255, 0x42)
+            } else {
+                Color::from_rgba8(255, 255, 255, 0x2B)
+            };
+            canvas.fill_rounded_rect(btn, 12.0, fill);
+            canvas.draw_rounded_rect(btn, 12.0, Color::from_rgba8(255, 255, 255, 0x5C), 1.0);
+            let btn_style = TextStyle::body(15.0, Color::WHITE)
+                .with_semi_bold(true)
+                .with_align(TextAlign::Center)
+                .with_vertical_center(true);
+            canvas.draw_text("Add items…", btn, &btn_style);
             return;
         }
 
@@ -3452,5 +3564,81 @@ mod tests {
         send_message(hwnd, WM_MOUSEMOVE, WPARAM(0), pack_xy(x0, y0));
         send_message(hwnd, WM_LBUTTONUP, WPARAM(0), pack_xy(x0, y0));
         assert_eq!(*reorders.lock().unwrap(), vec![(0, 2), (0, 8)]);
+    }
+
+    #[test]
+    fn empty_state_add_button_and_live_refresh_folder_work() {
+        let mut empty = work_folder();
+        empty.items.clear();
+        let work_area = RectInt::new(0, 0, 1920, 1040);
+        let mon = RectInt::new(0, 0, 1920, 1080);
+        let anchor = RectInt::new(120, 120, 146, 126);
+        let geom = PopupGeometry::compute_for_stage(
+            0,
+            PopupGrid::DEFAULT,
+            false,
+            anchor,
+            work_area,
+            mon,
+            1.0,
+        );
+        let add_clicks = Arc::new(AtomicUsize::new(0));
+        let add_cb = Arc::clone(&add_clicks);
+        let anim = AnimationSettings {
+            global_enabled: false,
+            ..Default::default()
+        };
+        let popup = FolderPopup::new(empty.clone(), geom, GlassAppearance::default(), None)
+            .with_stage_bounds(anchor, work_area, mon)
+            .with_animations(anim)
+            .with_on_add_items(move || {
+                add_cb.fetch_add(1, Ordering::SeqCst);
+            });
+
+        let mut opts = WindowOptions::new(
+            "popup-empty-test",
+            20_000,
+            20_000,
+            geom.window_width_dips,
+            geom.window_height_dips,
+        );
+        opts.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = LayeredWindow::new(opts, popup).unwrap();
+        let hwnd = window.hwnd();
+        let scale = window.dpi() as f32 / 96.0;
+
+        // Clicking the centered "Add items…" button in empty state invokes on_add_items.
+        let btn = geom.empty_add_button_design_rect();
+        let bx = ((geom.card_dips.left + (btn.left + btn.right) * 0.5 * geom.fit_scale) * scale)
+            .round() as i32;
+        let by = ((geom.card_dips.top + (btn.top + btn.bottom) * 0.5 * geom.fit_scale) * scale)
+            .round() as i32;
+        send_message(hwnd, WM_LBUTTONDOWN, WPARAM(0), pack_xy(bx, by));
+        send_message(hwnd, WM_LBUTTONUP, WPARAM(0), pack_xy(bx, by));
+        assert_eq!(add_clicks.load(Ordering::SeqCst), 1);
+
+        // Live refresh after dropping 6 items grows the card to 2 rows.
+        let h_empty = window
+            .with_handler::<FolderPopup, _>(|p| p.geometry().card_dips.height())
+            .unwrap();
+        let mut filled = empty;
+        for i in 0..6 {
+            filled.items.push(FolderItem {
+                id: format!("drop-{i}"),
+                display_name: format!("File {i}"),
+                target_path: format!("C:\\temp\\file{i}.txt"),
+                ..Default::default()
+            });
+        }
+        window
+            .with_handler_ctx::<FolderPopup, _>(|p, ctx| p.refresh_folder(filled, ctx))
+            .unwrap();
+        let (count, h_filled) = window
+            .with_handler::<FolderPopup, _>(|p| {
+                (p.item_ids().len(), p.geometry().card_dips.height())
+            })
+            .unwrap();
+        assert_eq!(count, 6);
+        assert!(h_filled > h_empty);
     }
 }
