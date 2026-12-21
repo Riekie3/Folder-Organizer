@@ -13,12 +13,14 @@ use std::fmt;
 
 use gf_ui::window::{LayeredWindow, WindowHandler, WindowOptions};
 use gf_win::desktop::{
-    DesktopWindows, is_visible, is_window, move_owned, owned_host_message, owner, set_owner,
+    DesktopWindows, is_visible, is_window, move_child_at_top, move_owned, owned_host_message,
+    owner, parent, screen_to_parent_client, set_owner, set_parent, show_child_at_top,
     show_owned_at_bottom, show_owned_pinned, window_rect,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::Error;
 
@@ -41,6 +43,24 @@ impl DesktopHostKind {
             Some("child-progman") => Self::ChildProgman,
             _ => Self::Owned,
         }
+    }
+
+    /// Suffix used in `poc-layout-{kind}.json`, matching C# `DesktopHostKind.ToString()`.
+    pub fn layout_suffix(self) -> &'static str {
+        match self {
+            Self::Owned => "Owned",
+            Self::ChildDefView => "ChildDefView",
+            Self::ChildProgman => "ChildProgman",
+        }
+    }
+}
+
+/// Factory matching `DesktopHostFactory.Create`.
+pub fn create_desktop_host(kind: DesktopHostKind) -> Box<dyn DesktopHost> {
+    match kind {
+        DesktopHostKind::Owned => Box::new(ProgmanOwnedHost::new()),
+        DesktopHostKind::ChildDefView => Box::new(DesktopChildHost::new(true)),
+        DesktopHostKind::ChildProgman => Box::new(DesktopChildHost::new(false)),
     }
 }
 
@@ -285,6 +305,139 @@ impl DesktopHost for ProgmanOwnedHost {
             return false;
         };
         owner(hwnd) == desktop.progman && is_visible(hwnd)
+    }
+}
+
+/// Option B from `DesktopChildHost.cs`: each surface is a real child window
+/// (`WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN`) inside Explorer's
+/// `SHELLDLL_DefView` (`--host=child-defview`) or directly inside `Progman`
+/// (`--host=child-progman`).
+#[derive(Debug)]
+pub struct DesktopChildHost {
+    use_def_view: bool,
+    desktop: Option<DesktopWindows>,
+}
+
+impl DesktopChildHost {
+    /// Creates a child host targeting `SHELLDLL_DefView` when `use_def_view`
+    /// is true, or `Progman` when false.
+    pub fn new(use_def_view: bool) -> Self {
+        Self {
+            use_def_view,
+            desktop: None,
+        }
+    }
+
+    fn ensure_desktop(&mut self) -> Result<DesktopWindows, DesktopError> {
+        if self.desktop.is_none() && !self.refresh_desktop() {
+            return Err(DesktopError::ShellUnavailable);
+        }
+        self.desktop.ok_or(DesktopError::ShellUnavailable)
+    }
+
+    fn parent_hwnd(&self, desktop: DesktopWindows) -> HWND {
+        if self.use_def_view {
+            desktop.def_view
+        } else {
+            desktop.progman
+        }
+    }
+
+    #[cfg(test)]
+    fn set_desktop_for_test(&mut self, desktop: DesktopWindows) {
+        self.desktop = Some(desktop);
+    }
+}
+
+impl DesktopHost for DesktopChildHost {
+    fn name(&self) -> &'static str {
+        if self.use_def_view {
+            "child-defview"
+        } else {
+            "child-progman"
+        }
+    }
+
+    fn desktop(&self) -> Option<DesktopWindows> {
+        self.desktop
+    }
+
+    fn refresh_desktop(&mut self) -> bool {
+        let found = DesktopWindows::find();
+        self.desktop = found.is_valid().then_some(found);
+        self.desktop.is_some()
+    }
+
+    fn create_surface(
+        &mut self,
+        id: &str,
+        content: Box<dyn WindowHandler>,
+        x: i32,
+        y: i32,
+        size_dips: (f32, f32),
+    ) -> Result<DesktopSurface, DesktopError> {
+        let desktop = self.ensure_desktop()?;
+        let host_parent = self.parent_hwnd(desktop);
+        let (cx, cy) = screen_to_parent_client(host_parent, x, y);
+        let title = format!("GlassFolders.Tile.{id}");
+        let options = WindowOptions {
+            title: &title,
+            x: cx,
+            y: cy,
+            width_dips: size_dips.0,
+            height_dips: size_dips.1,
+            style: WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            ex_style: WINDOW_EX_STYLE::default(),
+            owner: Some(host_parent),
+            message_filter: None,
+        };
+        let window = LayeredWindow::new_boxed(options, content)?;
+        let hwnd = window.hwnd();
+        show_child_at_top(hwnd, cx, cy);
+        Ok(DesktopSurface {
+            id: id.to_string(),
+            window: Some(window),
+        })
+    }
+
+    fn reattach(&mut self, surface: &DesktopSurface) -> bool {
+        let Some(desktop) = self.desktop else {
+            return false;
+        };
+        if !surface.is_alive() {
+            return false;
+        }
+        let Some(hwnd) = surface.hwnd() else {
+            return false;
+        };
+        let host_parent = self.parent_hwnd(desktop);
+        let rect = surface.screen_rect();
+        set_parent(hwnd, host_parent);
+        let (cx, cy) = screen_to_parent_client(host_parent, rect.left, rect.top);
+        show_child_at_top(hwnd, cx, cy);
+        true
+    }
+
+    fn move_surface(&self, surface: &DesktopSurface, x: i32, y: i32) {
+        let (Some(desktop), Some(hwnd)) = (self.desktop, surface.hwnd()) else {
+            return;
+        };
+        let host_parent = self.parent_hwnd(desktop);
+        let (cx, cy) = screen_to_parent_client(host_parent, x, y);
+        move_child_at_top(hwnd, cx, cy);
+    }
+
+    fn is_attached(&self, surface: &DesktopSurface) -> bool {
+        let Some(desktop) = self.desktop else {
+            return false;
+        };
+        if !surface.is_alive() {
+            return false;
+        }
+        let Some(hwnd) = surface.hwnd() else {
+            return false;
+        };
+        parent(hwnd) == self.parent_hwnd(desktop) && is_visible(hwnd)
     }
 }
 
@@ -599,5 +752,84 @@ mod tests {
         let unavailable = DesktopError::ShellUnavailable;
         assert_eq!(unavailable.to_string(), "Desktop shell is not available.");
         assert!(std::error::Error::source(&unavailable).is_none());
+    }
+
+    #[test]
+    fn host_factory_creates_owned_and_both_child_hosts() {
+        assert_eq!(create_desktop_host(DesktopHostKind::Owned).name(), "owned");
+        assert_eq!(
+            create_desktop_host(DesktopHostKind::ChildDefView).name(),
+            "child-defview"
+        );
+        assert_eq!(
+            create_desktop_host(DesktopHostKind::ChildProgman).name(),
+            "child-progman"
+        );
+        assert_eq!(DesktopHostKind::Owned.layout_suffix(), "Owned");
+        assert_eq!(
+            DesktopHostKind::ChildDefView.layout_suffix(),
+            "ChildDefView"
+        );
+        assert_eq!(
+            DesktopHostKind::ChildProgman.layout_suffix(),
+            "ChildProgman"
+        );
+    }
+
+    #[test]
+    fn child_host_creates_moves_and_reattaches_layered_child_surfaces() {
+        let _guard = lock();
+        let fake_parent_opts = WindowOptions {
+            title: "fake-defview-parent",
+            x: OFFSCREEN_X,
+            y: OFFSCREEN_Y,
+            width_dips: 400.0,
+            height_dips: 400.0,
+            style: WS_POPUP | WS_CLIPCHILDREN,
+            ex_style: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            owner: None,
+            message_filter: None,
+        };
+        let parent_win = LayeredWindow::new_boxed(fake_parent_opts, square()).unwrap();
+        let parent_hwnd = parent_win.hwnd();
+        parent_win.show_no_activate();
+
+        let fake_desktop = DesktopWindows {
+            progman: parent_hwnd,
+            def_view: parent_hwnd,
+            list_view: HWND::default(),
+            def_view_host: parent_hwnd,
+            tray: HWND::default(),
+        };
+
+        let mut host = DesktopChildHost::new(true);
+        host.set_desktop_for_test(fake_desktop);
+        let surface = host
+            .create_surface(
+                "child-tile",
+                square(),
+                OFFSCREEN_X + 20,
+                OFFSCREEN_Y + 30,
+                (64.0, 64.0),
+            )
+            .expect("create child surface");
+        let hwnd = surface.hwnd().expect("live child handle");
+        assert_eq!(style(hwnd) & WS_CHILD.0, WS_CHILD.0);
+        assert_eq!(parent(hwnd), parent_hwnd);
+        assert!(host.is_attached(&surface));
+
+        host.move_surface(&surface, OFFSCREEN_X + 55, OFFSCREEN_Y + 70);
+        let moved = surface.screen_rect();
+        assert_eq!(
+            (moved.left, moved.top),
+            (OFFSCREEN_X + 55, OFFSCREEN_Y + 70)
+        );
+
+        assert!(host.reattach(&surface));
+        assert!(host.is_attached(&surface));
+
+        drop(surface);
+        drop(parent_win);
+        assert!(!is_window(hwnd));
     }
 }

@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use args::CommandLine;
-use desktop::{DesktopHost, DesktopSurface, ProgmanOwnedHost};
+use desktop::{DesktopHost, DesktopHostKind, DesktopSurface, create_desktop_host};
 use gf_core::config::{AppPaths, ConfigurationManager};
 use gf_core::folders::FolderManager;
 use gf_core::layout::{
@@ -149,7 +149,7 @@ fn run() -> u8 {
         std::process::id()
     ));
 
-    match run_ui(&paths, Arc::clone(&log)) {
+    match run_ui(&paths, command_line.host_kind, Arc::clone(&log)) {
         Ok(code) => code,
         Err(message) => {
             log.log_error(&message, None);
@@ -237,7 +237,11 @@ fn run_gallery() -> Result<u8, String> {
 
 /// Creates the OLE apartment, hidden window, console handler and desktop folder
 /// tiles, then runs the message loop until `WM_QUIT`.
-fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
+fn run_ui(
+    paths: &AppPaths,
+    host_kind: DesktopHostKind,
+    log: Arc<DiagnosticService>,
+) -> Result<u8, String> {
     let apartment = OleApartment::init()
         .map_err(|error| format!("OLE apartment initialisation failed: {error}"))?;
     let window = MessageWindow::create()
@@ -269,7 +273,9 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
     let pending_drag_end: PendingTilePoint = Arc::new(Mutex::new(None));
     let pending_context_menu: PendingTilePoint = Arc::new(Mutex::new(None));
 
-    let layout_path = paths.base_app_data_dir().join("poc-layout-Owned.json");
+    let layout_path = paths
+        .base_app_data_dir()
+        .join(format!("poc-layout-{}.json", host_kind.layout_suffix()));
     let layout_store = TileLayoutStore::new(layout_path);
     let mut tile_layout = layout_store.load();
 
@@ -295,9 +301,9 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
     let mut monitor_service = MonitorService::new(Some(dispatch_hwnd), Arc::clone(&log));
     let mut displacement = MonitorDisplacementManager::new();
     let mut wallpaper_service = WallpaperService::new(Arc::clone(&log));
-    let mut host = ProgmanOwnedHost::new();
+    let mut host = create_desktop_host(host_kind);
     let (mut tile_surfaces, drop_registrations, mut cell_dip) = create_desktop_tiles(
-        &mut host,
+        host.as_mut(),
         &folders,
         &settings,
         &mut folder_manager,
@@ -477,7 +483,7 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
             if let Some((index, nx, ny)) = pending_drag_move.lock().ok().and_then(|mut g| g.take())
             {
                 if let Some(settle) = active_settle.take() {
-                    let finished = settle.finish(&tile_surfaces, &host);
+                    let finished = settle.finish(&tile_surfaces, host.as_ref());
                     if let Some(s) = tile_surfaces.get(finished) {
                         refresh_tile_backdrop(
                             &mut wallpaper_service,
@@ -543,13 +549,13 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
                     ny,
                 );
                 if let Some(old) = active_settle.take() {
-                    let _ = old.finish(&tile_surfaces, &host);
+                    let _ = old.finish(&tile_surfaces, host.as_ref());
                 }
                 active_settle = TileSettle::start(
                     index,
                     surface,
                     (nx, ny),
-                    &host,
+                    host.as_ref(),
                     &anim_service,
                     Some(dispatch_hwnd),
                 );
@@ -694,7 +700,7 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
                                     let scale =
                                         monitor_service.primary_monitor().dpi_scale.max(0.5);
                                     if let Some(old) = active_settle.take() {
-                                        let _ = old.finish(&tile_surfaces, &host);
+                                        let _ = old.finish(&tile_surfaces, host.as_ref());
                                     }
                                     if let Some((nx, ny)) = move_folder_to_monitor(
                                         &mut displacement,
@@ -736,19 +742,19 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
             recovery.notify_shell_ready();
         }
         WM_APP_SYSTEM_RESUMED => {
-            recovery.notify_system_resume(|| verify_all_surfaces(&host, &tile_surfaces));
+            recovery.notify_system_resume(|| verify_all_surfaces(host.as_ref(), &tile_surfaces));
         }
         WM_APP_DISPLAY_CHANGED => {
             monitor_service.notify_display_changed();
             schedule_backdrop_refresh(dispatch_hwnd);
-            recovery.verify_or_recover(|| verify_all_surfaces(&host, &tile_surfaces));
+            recovery.verify_or_recover(|| verify_all_surfaces(host.as_ref(), &tile_surfaces));
         }
         WM_APP_SETTING_CHANGED => {
             monitor_service.notify_display_changed();
             schedule_backdrop_refresh(dispatch_hwnd);
         }
         WM_TIMER if wparam.0 == RECOVERY_TIMER_ID => {
-            recovery.on_timer_desktop(&mut host, &tile_surfaces, shell_watcher.as_mut(), &log);
+            recovery.on_timer_desktop(host.as_mut(), &tile_surfaces, shell_watcher.as_mut(), &log);
         }
         WM_TIMER
             if wparam.0 == MONITOR_DEBOUNCE_TIMER_ID
@@ -767,7 +773,7 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
                 monitor_service.monitors(),
                 tile_w,
                 tile_h,
-                &host,
+                host.as_ref(),
                 &tile_surfaces,
             );
             schedule_backdrop_refresh(dispatch_hwnd);
@@ -782,7 +788,7 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
         }
         WM_TIMER if wparam.0 == TILE_SETTLE_TIMER_ID => {
             if let Some(ref mut settle) = active_settle
-                && let Some(finished_index) = settle.step(&tile_surfaces, &host)
+                && let Some(finished_index) = settle.step(&tile_surfaces, host.as_ref())
             {
                 active_settle = None;
                 if let Some(surface) = tile_surfaces.get(finished_index) {
@@ -827,7 +833,7 @@ struct TileEventQueues {
 /// cells avoiding desktop icons and other folders.
 #[allow(clippy::too_many_arguments)]
 fn create_desktop_tiles(
-    host: &mut ProgmanOwnedHost,
+    host: &mut dyn DesktopHost,
     folders: &[FolderDef],
     settings: &AppSettings,
     folder_manager: &mut FolderManager,

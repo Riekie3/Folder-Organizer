@@ -17,17 +17,17 @@ use gf_core::layout::RectInt;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
+    MapWindowPoints, MonitorFromPoint, MonitorFromWindow,
 };
 
 use crate::capture;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT,
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, HWND_BOTTOM, IsWindow, IsWindowVisible, MA_NOACTIVATE, PostMessageW,
-    SIZE_MINIMIZED, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_APP,
-    WM_MOUSEACTIVATE, WM_SIZE, WM_WINDOWPOSCHANGING,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetParent, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, HWND_BOTTOM, HWND_TOP, IsWindow, IsWindowVisible, MA_NOACTIVATE,
+    PostMessageW, SIZE_MINIMIZED, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WINDOWPOS, WM_APP, WM_MOUSEACTIVATE, WM_SIZE, WM_WINDOWPOSCHANGING,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -280,6 +280,65 @@ pub fn move_owned(hwnd: HWND, x: i32, y: i32) {
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Returns the parent window of a child window (`GetParent`), or null on failure.
+pub fn parent(hwnd: HWND) -> HWND {
+    // SAFETY: `GetParent` only inspects the handle.
+    unsafe { GetParent(hwnd) }.unwrap_or_default()
+}
+
+/// Re-parents `child` under `new_parent` (`SetParent`).
+pub fn set_parent(child: HWND, new_parent: HWND) {
+    // SAFETY: `child` and `new_parent` are live window handles.
+    let _ = unsafe { SetParent(child, Some(new_parent)) };
+}
+
+/// Converts a physical screen point `(screen_x, screen_y)` into `parent`'s
+/// client coordinates via `MapWindowPoints(NULL, parent, ...)`, matching
+/// `DesktopChildHost.ToParentClient`.
+pub fn screen_to_parent_client(parent: HWND, screen_x: i32, screen_y: i32) -> (i32, i32) {
+    let mut pts = [POINT {
+        x: screen_x,
+        y: screen_y,
+    }];
+    // SAFETY: `pts` is a valid 1-element mutable slice for `MapWindowPoints`.
+    let _ = unsafe { MapWindowPoints(None, Some(parent), &mut pts) };
+    (pts[0].x, pts[0].y)
+}
+
+/// Shows a child surface at parent-client `(cx, cy)` on top of its siblings
+/// without activating (`DesktopChildHost.CreateSurface` / `Reattach`).
+pub fn show_child_at_top(hwnd: HWND, cx: i32, cy: i32) {
+    // SAFETY: `hwnd` is a live child surface window.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            cx,
+            cy,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+}
+
+/// Moves a child surface to parent-client `(cx, cy)` on top of its siblings
+/// without activating (`DesktopChildHost.Move`).
+pub fn move_child_at_top(hwnd: HWND, cx: i32, cy: i32) {
+    // SAFETY: `hwnd` is a live child surface window.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            cx,
+            cy,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
         )
     };
 }
