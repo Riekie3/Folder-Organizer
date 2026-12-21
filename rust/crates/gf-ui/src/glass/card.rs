@@ -49,6 +49,7 @@ pub struct GlassCard {
     tint_strength: f64,
     rim_opacity: f32,
     shadow_opacity: f32,
+    gloss_opacity_scale: f32,
     light: bool,
     snapshot: Option<BackdropSnapshot>,
     current_tint: Option<GlassTint>,
@@ -69,6 +70,7 @@ impl GlassCard {
             tint_strength: 1.0,
             rim_opacity: 0.42,
             shadow_opacity: 0.38,
+            gloss_opacity_scale: 1.0,
             light: false,
             snapshot: None,
             current_tint: None,
@@ -103,6 +105,17 @@ impl GlassCard {
 
     pub fn set_corner_radius(&mut self, radius: f32) {
         self.corner_radius = radius.max(0.0);
+    }
+
+    /// Multiplier (`0.0..=1.0`) applied to the top specular gloss highlight
+    /// (used by one-shot `Shimmer` animations).
+    pub fn gloss_opacity_scale(&self) -> f32 {
+        self.gloss_opacity_scale
+    }
+
+    /// Sets the top specular gloss opacity multiplier (`0.0..=1.0`).
+    pub fn set_gloss_opacity_scale(&mut self, scale: f32) {
+        self.gloss_opacity_scale = scale.clamp(0.0, 1.0);
     }
 
     /// Applies `GlassAppearance` (tint strength, rim, shadow, corner radius)
@@ -262,7 +275,8 @@ impl GlassCard {
             // Top specular gloss (GlassTint.TopGlossOpacity = 0.22 fading to 0 at 25% height).
             let gloss_alpha_base =
                 (GlassTint::TOP_GLOSS_OPACITY * 255.0).round_ties_even() as f32 / 255.0;
-            let gloss_alpha = gloss_alpha_base * if light { 0.55 } else { 1.0 };
+            let gloss_alpha =
+                gloss_alpha_base * if light { 0.55 } else { 1.0 } * self.gloss_opacity_scale;
             let gloss_stops = [
                 GradientStop::new(0.0, Color::WHITE.with_alpha(gloss_alpha)),
                 GradientStop::new(0.25, Color::WHITE.with_alpha(0.0)),

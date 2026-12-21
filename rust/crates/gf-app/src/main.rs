@@ -337,10 +337,17 @@ fn run_ui(
     let code = run_message_loop_with(dispatch_hwnd, |msg, wparam, _lparam| match msg {
         WM_APP_TILE_CLICKED => {
             let index = wparam.0;
-            if let Some((open_idx, _)) = active_popup.take() {
-                set_tile_open(&tile_surfaces, open_idx, false);
-                last_popup_closed = Some((open_idx, Instant::now()));
-                return;
+            if let Some((open_idx, popup_window)) = active_popup.as_ref() {
+                if *open_idx == index {
+                    let _ = popup_window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
+                        p.dismiss(ctx);
+                    });
+                    return;
+                }
+                if let Some((old_idx, _)) = active_popup.take() {
+                    set_tile_open(&tile_surfaces, old_idx, false);
+                    last_popup_closed = Some((old_idx, Instant::now()));
+                }
             }
             if last_popup_closed.is_some_and(|(last_idx, closed)| {
                 last_idx == index && closed.elapsed() < Duration::from_millis(250)
@@ -369,6 +376,7 @@ fn run_ui(
                 folder.clone(),
                 grid,
                 appearance,
+                settings.animation.clone(),
                 anchor,
                 move || {
                     let _ = post_message(close_hwnd, WM_APP_POPUP_CLOSE, WPARAM(index), LPARAM(0));

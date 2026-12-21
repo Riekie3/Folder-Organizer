@@ -11,7 +11,9 @@
 //! Paging, expand/collapse, animations, drag-reorder, context menus and
 //! Explorer drop arrive in Phase 5.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gf_core::layout::RectInt;
 use gf_core::model::{
@@ -59,6 +61,14 @@ const PAGE_OFFSET_TRACK_KEY: u64 = 11;
 const PAGE_OPACITY_TRACK_KEY: u64 = 12;
 const CARD_TOP_TRACK_KEY: u64 = 13;
 const CARD_HEIGHT_TRACK_KEY: u64 = 14;
+const CARD_SCALE_TRACK_KEY: u64 = 15;
+const CARD_OPACITY_TRACK_KEY: u64 = 16;
+const SHIMMER_TRACK_KEY: u64 = 17;
+const ITEM_PRESS_TRACK_BASE: u64 = 1_000;
+
+/// Scale applied to an item icon while pressed (`FolderPopup.xaml.cs` line 482).
+const ITEM_PRESS_SCALE: f64 = 0.94;
+const ITEM_PRESS_DURATION_MS: f64 = 90.0;
 
 /// Native card-menu command IDs (temporary until R7.1's glass context menu).
 const CARD_MENU_ADD_ITEMS: u32 = 1;
@@ -405,6 +415,13 @@ pub struct FolderPopup {
     /// Page slide X offset in design units and fade opacity (`PageTransition`).
     page_offset_x: f32,
     page_opacity: f32,
+    /// Open/close card scale & opacity (`FolderOpenClose`).
+    card_scale: f32,
+    card_opacity: f32,
+    /// Per-slot icon press scale (`ItemPress`, 0.94 when pressed, 1.0 at rest).
+    item_press_scales: HashMap<usize, f32>,
+    is_closing: bool,
+    close_done: Rc<Cell<bool>>,
     appearance: GlassAppearance,
     card: GlassCard,
     header_icon: FolderIconView,
@@ -463,6 +480,11 @@ impl FolderPopup {
             anim_card_height_dips: geometry.card_dips.height(),
             page_offset_x: 0.0,
             page_opacity: 1.0,
+            card_scale: 1.0,
+            card_opacity: 1.0,
+            item_press_scales: HashMap::new(),
+            is_closing: false,
+            close_done: Rc::new(Cell::new(false)),
             geometry,
             appearance,
             card,
@@ -520,10 +542,134 @@ impl FolderPopup {
     }
 
     /// Configures animation settings (`AppSettings::animation`).
-    #[allow(dead_code)] // Wired in R5.2/R5.3 and tests.
     pub fn with_animations(mut self, settings: AnimationSettings) -> Self {
         self.animations.set_settings(settings);
         self
+    }
+
+    /// Starts the popup open animation (`PopupOpen` from the anchor tile's
+    /// centre) and the one-shot glass gloss `Shimmer` pulse.
+    pub fn play_open(&mut self, ctx: &WindowContext) {
+        self.animator.popup_open(
+            &self.animations,
+            CARD_SCALE_TRACK_KEY,
+            CARD_OPACITY_TRACK_KEY,
+            Some(ctx),
+            None,
+        );
+        self.animator
+            .shimmer(&self.animations, SHIMMER_TRACK_KEY, Some(ctx));
+        self.card_scale = self.animator.value(CARD_SCALE_TRACK_KEY, 1.0) as f32;
+        self.card_opacity = self.animator.value(CARD_OPACITY_TRACK_KEY, 1.0) as f32;
+        self.card
+            .set_gloss_opacity_scale(self.animator.value(SHIMMER_TRACK_KEY, 1.0) as f32);
+        ctx.invalidate();
+    }
+
+    /// Closes the popup with the `PopupClose` shrink animation (or immediately
+    /// when `FolderOpenClose` animations are off), ignoring further hits while
+    /// shrinking.
+    pub fn dismiss(&mut self, ctx: &WindowContext) {
+        if self.is_closing || self.closing_signaled {
+            return;
+        }
+        self.is_closing = true;
+        self.hovered_header = None;
+        self.pressed_header = None;
+        self.hovered_item = None;
+        self.pressed_item = None;
+        self.hovered_dot = None;
+        self.pressed_dot = None;
+
+        if !self
+            .animations
+            .should_animate(AnimationCategory::FolderOpenClose)
+        {
+            self.signal_close();
+            return;
+        }
+
+        self.close_done.set(false);
+        let done = Rc::clone(&self.close_done);
+        self.animator.popup_close(
+            &self.animations,
+            CARD_SCALE_TRACK_KEY,
+            CARD_OPACITY_TRACK_KEY,
+            Some(ctx),
+            Some(Box::new(move || done.set(true))),
+        );
+        self.card_scale = self.animator.value(CARD_SCALE_TRACK_KEY, 1.0) as f32;
+        self.card_opacity = self.animator.value(CARD_OPACITY_TRACK_KEY, 1.0) as f32;
+        ctx.invalidate();
+        if self.close_done.get() {
+            self.signal_close();
+        }
+    }
+
+    /// Anchor tile centre in window DIPs — the origin around which the card
+    /// scales during `PopupOpen` / `PopupClose` (`FolderPopup.AnimationOrigin`).
+    fn animation_origin_dips(&self) -> (f32, f32) {
+        let scale = self.geometry.dpi_scale.max(0.01) as f32;
+        let ax = (self.anchor_px.left as f32 + self.anchor_px.width as f32 * 0.5
+            - self.geometry.window_x as f32)
+            / scale;
+        let ay = (self.anchor_px.top as f32 + self.anchor_px.height as f32 * 0.5
+            - self.geometry.window_y as f32)
+            / scale;
+        (ax, ay)
+    }
+
+    fn set_item_press_scale(&mut self, local_idx: usize, pressed: bool, ctx: &WindowContext) {
+        let key = ITEM_PRESS_TRACK_BASE + local_idx as u64;
+        let current = self
+            .item_press_scales
+            .get(&local_idx)
+            .copied()
+            .unwrap_or(1.0);
+        let target = if pressed { ITEM_PRESS_SCALE } else { 1.0 };
+        self.animator.scale(
+            &self.animations,
+            key,
+            (f64::from(current), target),
+            ITEM_PRESS_DURATION_MS,
+            AnimationCategory::ItemPress,
+            Some(ctx),
+        );
+        let next = self.animator.value(key, target) as f32;
+        if (next - 1.0).abs() < 0.0005 && !pressed {
+            self.item_press_scales.remove(&local_idx);
+        } else {
+            self.item_press_scales.insert(local_idx, next);
+        }
+        ctx.invalidate();
+    }
+
+    #[cfg(test)]
+    pub fn card_scale(&self) -> f32 {
+        self.card_scale
+    }
+
+    #[cfg(test)]
+    pub fn card_opacity(&self) -> f32 {
+        self.card_opacity
+    }
+
+    #[cfg(test)]
+    pub fn gloss_opacity_scale(&self) -> f32 {
+        self.card.gloss_opacity_scale()
+    }
+
+    #[cfg(test)]
+    pub fn item_press_scale(&self, local_idx: usize) -> f32 {
+        self.item_press_scales
+            .get(&local_idx)
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    #[cfg(test)]
+    pub fn is_closing(&self) -> bool {
+        self.is_closing
     }
 
     /// Registers a callback invoked when the user chooses "Add items…" from
@@ -661,6 +807,7 @@ impl FolderPopup {
             hovered_item: self.hovered_item,
             pressed_item: self.pressed_item,
             focused_item: self.focused_item,
+            item_press_scales: &self.item_press_scales,
         };
         let _ = card.paint(canvas, card_rect, card_screen_px, |c, rect| {
             view.paint(c, rect);
@@ -683,6 +830,7 @@ impl FolderPopup {
         folder: FolderDef,
         grid: PopupGrid,
         appearance: GlassAppearance,
+        animations: AnimationSettings,
         anchor_px: RectInt,
         on_close: impl FnMut() + 'static,
         on_item_click: impl FnMut(FolderItem) + 'static,
@@ -718,6 +866,7 @@ impl FolderPopup {
         let title = format!("GlassFolders – {}", folder.name);
         let popup = Self::new(folder, geometry, appearance, snapshot)
             .with_stage_bounds(anchor_px, work_area, monitor_bounds)
+            .with_animations(animations)
             .with_callbacks(on_close, on_item_click);
         let options = WindowOptions {
             title: &title,
@@ -732,6 +881,7 @@ impl FolderPopup {
         };
         let window = LayeredWindow::new(options, popup)?;
         window.show();
+        let _ = window.with_handler_ctx::<Self, _>(|p, ctx| p.play_open(ctx));
         Ok(window)
     }
 
@@ -797,6 +947,7 @@ impl FolderPopup {
         self.current_page = target;
         self.hovered_item = None;
         self.pressed_item = None;
+        self.item_press_scales.clear();
         if let Some(focused) = self.focused_item {
             let count = self.visible_item_count();
             self.focused_item = if count == 0 {
@@ -1037,12 +1188,20 @@ fn rect_union(a: RectInt, b: RectInt) -> RectInt {
 
 impl WindowHandler for FolderPopup {
     fn paint(&mut self, canvas: &mut Canvas<'_>) {
+        if self.card_opacity <= 0.001 {
+            return;
+        }
         let card_rect = self.current_card_dips();
         let card_screen_px = self.current_card_screen_px();
+        let (ax, ay) = self.animation_origin_dips();
+        let card_scale = self.card_scale;
+        let card_opacity = self.card_opacity;
         let can_expand = self.can_expand();
         let total_pages = self.total_pages().max(1) as usize;
         let current_page = self.current_page.max(0) as usize;
         let (page_start, page_count) = self.page_slice();
+        let (win_w, win_h) = canvas.size_dips();
+        let full_bounds = Rect::from_xywh(0.0, 0.0, win_w, win_h);
         // Split borrow so `self.card.paint` can invoke our content painter.
         let card = &mut self.card;
         let view = PopupContentView {
@@ -1071,13 +1230,35 @@ impl WindowHandler for FolderPopup {
             hovered_item: self.hovered_item,
             pressed_item: self.pressed_item,
             focused_item: self.focused_item,
+            item_press_scales: &self.item_press_scales,
         };
-        let _ = card.paint(canvas, card_rect, card_screen_px, |c, rect| {
-            view.paint(c, rect);
-        });
+        let mut draw_card = |c: &mut Canvas<'_>| {
+            if (card_scale - 1.0).abs() > 0.001 {
+                let xform = Transform2D::translate(-ax, -ay)
+                    .then(Transform2D::scale(card_scale, card_scale))
+                    .then(Transform2D::translate(ax, ay));
+                c.with_transform(xform, |scaled| {
+                    let _ = card.paint(scaled, card_rect, card_screen_px, |cc, rect| {
+                        view.paint(cc, rect);
+                    });
+                });
+            } else {
+                let _ = card.paint(c, card_rect, card_screen_px, |cc, rect| {
+                    view.paint(cc, rect);
+                });
+            }
+        };
+        if card_opacity < 0.999 {
+            canvas.with_opacity_layer(card_opacity, full_bounds, draw_card);
+        } else {
+            draw_card(canvas);
+        }
     }
 
     fn hit_test(&self, x: f32, y: f32) -> bool {
+        if self.is_closing {
+            return false;
+        }
         // Only the rounded card itself catches clicks; the soft shadow margin
         // around it lets clicks pass through (and deactivate the popup).
         rect_contains(self.current_card_dips(), x, y)
@@ -1109,6 +1290,11 @@ impl WindowHandler for FolderPopup {
             None => (false, None, None, None),
         };
         self.set_header_hovered(in_header, ctx);
+        if let Some(pressed) = self.pressed_item
+            && new_item != Some(pressed)
+        {
+            self.set_item_press_scale(pressed, false, ctx);
+        }
         if new_header != self.hovered_header
             || new_item != self.hovered_item
             || new_dot != self.hovered_dot
@@ -1122,6 +1308,9 @@ impl WindowHandler for FolderPopup {
 
     fn mouse_leave(&mut self, ctx: &WindowContext) {
         self.set_header_hovered(false, ctx);
+        if let Some(pressed) = self.pressed_item {
+            self.set_item_press_scale(pressed, false, ctx);
+        }
         if self.hovered_header.is_some()
             || self.pressed_header.is_some()
             || self.hovered_item.is_some()
@@ -1140,7 +1329,7 @@ impl WindowHandler for FolderPopup {
     }
 
     fn mouse_down(&mut self, ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
-        if button != MouseButton::Left {
+        if self.is_closing || button != MouseButton::Left {
             return;
         }
         if let Some((dx, dy)) = self.geometry.dip_to_design(x, y) {
@@ -1152,12 +1341,15 @@ impl WindowHandler for FolderPopup {
                 ctx.invalidate();
             } else if let Some(idx) = self.hit_item(dx, dy) {
                 self.pressed_item = Some(idx);
-                ctx.invalidate();
+                self.set_item_press_scale(idx, true, ctx);
             }
         }
     }
 
     fn mouse_up(&mut self, ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
+        if self.is_closing {
+            return;
+        }
         if button == MouseButton::Right {
             if let Some((dx, dy)) = self.geometry.dip_to_design(x, y)
                 && self.hit_item(dx, dy).is_none()
@@ -1173,6 +1365,9 @@ impl WindowHandler for FolderPopup {
         let was_header = self.pressed_header.take();
         let was_item = self.pressed_item.take();
         let was_dot = self.pressed_dot.take();
+        if let Some(idx) = was_item {
+            self.set_item_press_scale(idx, false, ctx);
+        }
         ctx.invalidate();
 
         let Some((dx, dy)) = self.geometry.dip_to_design(x, y) else {
@@ -1182,7 +1377,7 @@ impl WindowHandler for FolderPopup {
             && self.hit_header_button(dx, dy) == Some(btn)
         {
             match btn {
-                HeaderButton::Close => self.signal_close(),
+                HeaderButton::Close => self.dismiss(ctx),
                 HeaderButton::Expand => self.toggle_expanded(ctx),
                 HeaderButton::More => {
                     let more = self.geometry.more_button_design_rect();
@@ -1215,12 +1410,15 @@ impl WindowHandler for FolderPopup {
                 if let Some(cb) = self.on_item_click.as_mut() {
                     cb(item);
                 }
-                self.signal_close();
+                self.dismiss(ctx);
             }
         }
     }
 
     fn mouse_wheel(&mut self, ctx: &WindowContext, delta: i32, _x: f32, _y: f32) {
+        if self.is_closing {
+            return;
+        }
         self.wheel_delta += delta;
         if self.wheel_delta.abs() < WHEEL_NOTCH {
             return;
@@ -1231,6 +1429,9 @@ impl WindowHandler for FolderPopup {
     }
 
     fn key_down(&mut self, ctx: &WindowContext, vk: u32) {
+        if self.is_closing {
+            return;
+        }
         if vk == VK_TAB {
             let count = self.visible_item_count();
             if count > 0 {
@@ -1263,7 +1464,7 @@ impl WindowHandler for FolderPopup {
                 if let Some(cb) = self.on_item_click.as_mut() {
                     cb(item);
                 }
-                self.signal_close();
+                self.dismiss(ctx);
             }
             return;
         }
@@ -1271,7 +1472,7 @@ impl WindowHandler for FolderPopup {
             return;
         }
         match vk {
-            VK_ESCAPE => self.signal_close(),
+            VK_ESCAPE => self.dismiss(ctx),
             VK_LEFT | VK_PRIOR => self.go_to_page(self.current_page - 1, true, ctx),
             VK_RIGHT | VK_NEXT => self.go_to_page(self.current_page + 1, true, ctx),
             VK_HOME => self.go_to_page(0, true, ctx),
@@ -1280,9 +1481,9 @@ impl WindowHandler for FolderPopup {
         }
     }
 
-    fn deactivated(&mut self, _ctx: &WindowContext) {
+    fn deactivated(&mut self, ctx: &WindowContext) {
         if !self.is_showing_dialog {
-            self.signal_close();
+            self.dismiss(ctx);
         }
     }
 
@@ -1302,7 +1503,25 @@ impl WindowHandler for FolderPopup {
                 CARD_HEIGHT_TRACK_KEY,
                 f64::from(self.geometry.card_dips.height()),
             ) as f32;
+            self.card_scale = self.animator.value(CARD_SCALE_TRACK_KEY, 1.0) as f32;
+            self.card_opacity = self.animator.value(CARD_OPACITY_TRACK_KEY, 1.0) as f32;
+            self.card
+                .set_gloss_opacity_scale(self.animator.value(SHIMMER_TRACK_KEY, 1.0) as f32);
+            let active_slots: Vec<usize> = self.item_press_scales.keys().copied().collect();
+            for slot in active_slots {
+                let val =
+                    self.animator
+                        .value(ITEM_PRESS_TRACK_BASE + slot as u64, 1.0) as f32;
+                if (val - 1.0).abs() < 0.0005 && self.pressed_item != Some(slot) {
+                    self.item_press_scales.remove(&slot);
+                } else {
+                    self.item_press_scales.insert(slot, val);
+                }
+            }
             ctx.invalidate();
+            if self.is_closing && self.close_done.get() {
+                self.signal_close();
+            }
         }
     }
 }
@@ -1335,6 +1554,7 @@ struct PopupContentView<'a> {
     hovered_item: Option<usize>,
     pressed_item: Option<usize>,
     focused_item: Option<usize>,
+    item_press_scales: &'a HashMap<usize, f32>,
 }
 
 impl PopupContentView<'_> {
@@ -1517,39 +1737,55 @@ impl PopupContentView<'_> {
                 let icon_left = cell.left + (cell.width() - icon_size) / 2.0;
                 let icon_top = cell.top + 10.0;
                 let icon_host = Rect::from_xywh(icon_left, icon_top, icon_size, icon_size);
-
-                if let Some(icon) = self.icons.get(&item.id) {
-                    if icon.is_low_res {
-                        paint_icon_tile_backdrop(c, icon_host);
-                        let inset = (icon_size - low_res_size) / 2.0;
-                        let small = Rect::from_xywh(
-                            icon_host.left + inset,
-                            icon_host.top + inset,
-                            low_res_size,
-                            low_res_size,
-                        );
-                        c.draw_bgra_bitmap(
-                            &icon.pixels,
-                            icon.width,
-                            icon.height,
-                            icon.width * 4,
-                            small,
-                            None,
-                            1.0,
-                        );
+                let press_scale = self
+                    .item_press_scales
+                    .get(&local_idx)
+                    .copied()
+                    .unwrap_or(1.0);
+                let draw_icon = |ic: &mut Canvas<'_>| {
+                    if let Some(icon) = self.icons.get(&item.id) {
+                        if icon.is_low_res {
+                            paint_icon_tile_backdrop(ic, icon_host);
+                            let inset = (icon_size - low_res_size) / 2.0;
+                            let small = Rect::from_xywh(
+                                icon_host.left + inset,
+                                icon_host.top + inset,
+                                low_res_size,
+                                low_res_size,
+                            );
+                            ic.draw_bgra_bitmap(
+                                &icon.pixels,
+                                icon.width,
+                                icon.height,
+                                icon.width * 4,
+                                small,
+                                None,
+                                1.0,
+                            );
+                        } else {
+                            ic.draw_bgra_bitmap(
+                                &icon.pixels,
+                                icon.width,
+                                icon.height,
+                                icon.width * 4,
+                                icon_host,
+                                None,
+                                1.0,
+                            );
+                        }
                     } else {
-                        c.draw_bgra_bitmap(
-                            &icon.pixels,
-                            icon.width,
-                            icon.height,
-                            icon.width * 4,
-                            icon_host,
-                            None,
-                            1.0,
-                        );
+                        self.paint_generic_icon(ic, icon_host, item.item_type);
                     }
+                };
+                if (press_scale - 1.0).abs() > 0.001 {
+                    let cx = (icon_host.left + icon_host.right) * 0.5;
+                    let cy = (icon_host.top + icon_host.bottom) * 0.5;
+                    let xform = Transform2D::translate(-cx, -cy)
+                        .then(Transform2D::scale(press_scale, press_scale))
+                        .then(Transform2D::translate(cx, cy));
+                    c.with_transform(xform, draw_icon);
                 } else {
-                    self.paint_generic_icon(c, icon_host, item.item_type);
+                    draw_icon(c);
                 }
 
                 let label_left = cell.left + (cell.width() - LABEL_WIDTH) / 2.0;
@@ -1695,9 +1931,14 @@ mod tests {
             false,
         );
 
+        let no_anim = AnimationSettings {
+            global_enabled: false,
+            ..Default::default()
+        };
         let closes = Arc::new(AtomicUsize::new(0));
         let closes_cb = Arc::clone(&closes);
         let popup = FolderPopup::new(work.clone(), geom, GlassAppearance::default(), Some(snap))
+            .with_animations(no_anim.clone())
             .with_callbacks(
                 move || {
                     closes_cb.fetch_add(1, Ordering::SeqCst);
@@ -1748,12 +1989,14 @@ mod tests {
         // Separate popup verifies clicking the close button triggers close.
         let closes2 = Arc::new(AtomicUsize::new(0));
         let closes2_cb = Arc::clone(&closes2);
-        let popup2 = FolderPopup::new(work, geom, GlassAppearance::default(), None).with_callbacks(
-            move || {
-                closes2_cb.fetch_add(1, Ordering::SeqCst);
-            },
-            |_| {},
-        );
+        let popup2 = FolderPopup::new(work, geom, GlassAppearance::default(), None)
+            .with_animations(no_anim)
+            .with_callbacks(
+                move || {
+                    closes2_cb.fetch_add(1, Ordering::SeqCst);
+                },
+                |_| {},
+            );
         let window2 = LayeredWindow::new(opts, popup2).unwrap();
         let scale = window2.dpi() as f32 / 96.0;
         let close_rect = geom.close_button_design_rect();
@@ -1788,6 +2031,10 @@ mod tests {
         let fake_cb = Arc::clone(&fake);
 
         let popup = FolderPopup::new(work.clone(), geom, GlassAppearance::default(), None)
+            .with_animations(AnimationSettings {
+                global_enabled: false,
+                ..Default::default()
+            })
             .with_callbacks(
                 move || {
                     closes_cb.fetch_add(1, Ordering::SeqCst);
@@ -2041,5 +2288,119 @@ mod tests {
         );
         send_message(hwnd, WM_KEYDOWN, WPARAM(VK_RETURN as usize), LPARAM(0));
         assert_eq!(*launched.lock().unwrap(), vec!["item-5".to_owned()]);
+    }
+
+    #[test]
+    fn open_close_shimmer_and_item_press_animations_run_and_complete() {
+        use gf_ui::anim::POPUP_START_SCALE;
+        use windows::Win32::UI::WindowsAndMessaging::WM_TIMER;
+
+        let work = work_folder();
+        let work_area = RectInt::new(0, 0, 1920, 1040);
+        let mon = RectInt::new(0, 0, 1920, 1080);
+        let anchor = RectInt::new(120, 120, 146, 126);
+        let geom = PopupGeometry::compute_for_stage(
+            work.items.len(),
+            PopupGrid::DEFAULT,
+            false,
+            anchor,
+            work_area,
+            mon,
+            1.0,
+        );
+        let closes = Arc::new(AtomicUsize::new(0));
+        let closes_cb = Arc::clone(&closes);
+        let anim = AnimationSettings {
+            global_enabled: true,
+            follow_windows: false,
+            ..Default::default()
+        };
+        let popup = FolderPopup::new(work, geom, GlassAppearance::default(), None)
+            .with_stage_bounds(anchor, work_area, mon)
+            .with_animations(anim)
+            .with_callbacks(
+                move || {
+                    closes_cb.fetch_add(1, Ordering::SeqCst);
+                },
+                |_| {},
+            );
+
+        let mut opts = WindowOptions::new(
+            "popup-anim-test",
+            20_000,
+            20_000,
+            geom.window_width_dips,
+            geom.window_height_dips,
+        );
+        opts.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = LayeredWindow::new(opts, popup).unwrap();
+        let hwnd = window.hwnd();
+
+        // Trigger PopupOpen + Shimmer.
+        window
+            .with_handler_ctx::<FolderPopup, _>(|p, ctx| p.play_open(ctx))
+            .unwrap();
+        let (s0, o0) = window
+            .with_handler::<FolderPopup, _>(|p| (p.card_scale(), p.card_opacity()))
+            .unwrap();
+        assert!((s0 - POPUP_START_SCALE as f32).abs() < 0.01);
+        assert!(o0 < 0.01);
+
+        // Mid-open: scale grows, shimmer dips gloss below 1.0 around 400 ms.
+        for _ in 0..25 {
+            send_message(hwnd, WM_TIMER, WPARAM(ANIM_TIMER_ID), LPARAM(0));
+        }
+        let gloss_mid = window
+            .with_handler::<FolderPopup, _>(|p| p.gloss_opacity_scale())
+            .unwrap();
+        assert!(
+            gloss_mid < 0.95,
+            "shimmer should dip gloss opacity around 400 ms, got {gloss_mid}"
+        );
+
+        // Finish open + shimmer (~850 ms total).
+        for _ in 0..40 {
+            send_message(hwnd, WM_TIMER, WPARAM(ANIM_TIMER_ID), LPARAM(0));
+        }
+        let (s_open, o_open, gloss_end) = window
+            .with_handler::<FolderPopup, _>(|p| {
+                (p.card_scale(), p.card_opacity(), p.gloss_opacity_scale())
+            })
+            .unwrap();
+        assert!((s_open - 1.0).abs() < 0.001);
+        assert!((o_open - 1.0).abs() < 0.001);
+        assert!((gloss_end - 1.0).abs() < 0.001);
+
+        // ItemPress: mouse down shrinks item 0 icon toward 0.94 over 90 ms.
+        let scale = window.dpi() as f32 / 96.0;
+        let cell = geom.item_cell_design_rect(0);
+        let ix = ((geom.card_dips.left + (cell.left + cell.right) * 0.5 * geom.fit_scale) * scale)
+            .round() as i32;
+        let iy = ((geom.card_dips.top + (cell.top + cell.bottom) * 0.5 * geom.fit_scale) * scale)
+            .round() as i32;
+        send_message(hwnd, WM_LBUTTONDOWN, WPARAM(0), pack_xy(ix, iy));
+        for _ in 0..8 {
+            send_message(hwnd, WM_TIMER, WPARAM(ANIM_TIMER_ID), LPARAM(0));
+        }
+        let pressed_scale = window
+            .with_handler::<FolderPopup, _>(|p| p.item_press_scale(0))
+            .unwrap();
+        assert!(
+            (pressed_scale - 0.94).abs() < 0.01,
+            "pressed item scale should settle at 0.94, got {pressed_scale}"
+        );
+
+        // Escape triggers animated dismiss: hit_test off, on_close deferred until 170 ms finishes.
+        send_message(hwnd, WM_KEYDOWN, WPARAM(VK_ESCAPE as usize), LPARAM(0));
+        assert!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.is_closing())
+                .unwrap()
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        for _ in 0..15 {
+            send_message(hwnd, WM_TIMER, WPARAM(ANIM_TIMER_ID), LPARAM(0));
+        }
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
     }
 }

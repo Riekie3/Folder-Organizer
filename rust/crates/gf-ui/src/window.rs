@@ -943,6 +943,21 @@ impl LayeredWindow {
         .flatten()
     }
 
+    /// Runs `f` with mutable access to the concrete handler type `H` plus a
+    /// [`WindowContext`] for timers, invalidation, or geometry queries.
+    pub fn with_handler_ctx<H: WindowHandler + 'static, R>(
+        &self,
+        f: impl FnOnce(&mut H, &WindowContext) -> R,
+    ) -> Option<R> {
+        let hwnd = self.hwnd;
+        with_state(hwnd, |state| {
+            let ctx = WindowContext::new(hwnd, state.dpi);
+            let any: &mut dyn std::any::Any = state.handler.as_mut();
+            any.downcast_mut::<H>().map(|h| f(h, &ctx))
+        })
+        .flatten()
+    }
+
     /// Hides the window.
     pub fn hide(&self) {
         // SAFETY: `hwnd` is a live top-level window owned by this value.
