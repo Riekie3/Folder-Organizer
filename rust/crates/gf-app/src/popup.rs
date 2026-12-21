@@ -29,12 +29,13 @@ use gf_ui::geometry::{PathData, folder_glyphs, icons};
 use gf_ui::glass::card::{GlassCard, SHADOW_MARGIN};
 use gf_ui::glass::snapshot::BackdropSnapshot;
 use gf_ui::graphics::{Brush, Canvas, Color, GradientStop, Rect, Transform2D};
+use gf_ui::menu::{GlassMenuItem, show_glass_menu};
 use gf_ui::text::{TextAlign, TextStyle};
+use gf_ui::theme::ThemeColors;
 use gf_ui::window::{
     CursorKind, LayeredWindow, MouseButton, WindowContext, WindowHandler, WindowOptions,
 };
 use gf_win::desktop::monitor_for_rect;
-use gf_win::native_menu::{NativeMenuItem, show_popup_menu};
 use windows::Win32::UI::WindowsAndMessaging::{WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP};
 use windows::core::Result as WinResult;
 
@@ -88,9 +89,26 @@ const DRAG_GHOST_LIFT_SCALE: f64 = 1.06;
 const ITEM_PRESS_SCALE: f64 = 0.94;
 const ITEM_PRESS_DURATION_MS: f64 = 90.0;
 
-/// Native card-menu command IDs (temporary until R7.1's glass context menu).
+/// Card-menu & item-menu command IDs.
 const CARD_MENU_ADD_ITEMS: u32 = 1;
 const CARD_MENU_TOGGLE_EXPAND: u32 = 2;
+
+const ITEM_MENU_OPEN: u32 = 10;
+const ITEM_MENU_OPEN_LOCATION: u32 = 11;
+const ITEM_MENU_RENAME: u32 = 12;
+const ITEM_MENU_CHANGE_ICON: u32 = 13;
+const ITEM_MENU_RESET_ICON: u32 = 14;
+const ITEM_MENU_REMOVE: u32 = 15;
+
+/// Context-menu action chosen by the user on one item inside [`FolderPopup`].
+#[derive(Clone, Debug)]
+pub enum PopupItemAction {
+    OpenLocation(FolderItem),
+    Rename(FolderItem),
+    ChangeIcon(FolderItem),
+    ResetIcon(FolderItem),
+    Remove(FolderItem),
+}
 
 /// Extra pixels around the card captured into the backdrop snapshot so the
 /// blur pulls in real pixels at the card edges (`FolderPopup.CaptureOverscan`).
@@ -515,6 +533,7 @@ pub struct FolderPopup {
     is_closing: bool,
     close_done: Rc<Cell<bool>>,
     appearance: GlassAppearance,
+    theme: ThemeColors,
     card: GlassCard,
     header_icon: FolderIconView,
     close_path: PathData,
@@ -546,6 +565,7 @@ pub struct FolderPopup {
     on_item_click: Option<Box<dyn FnMut(FolderItem)>>,
     on_add_items: Option<Box<dyn FnMut()>>,
     on_reorder: Option<Box<dyn FnMut(usize, usize)>>,
+    on_item_action: Option<Box<dyn FnMut(PopupItemAction)>>,
 }
 
 impl FolderPopup {
@@ -592,6 +612,7 @@ impl FolderPopup {
             close_done: Rc::new(Cell::new(false)),
             geometry,
             appearance,
+            theme: ThemeColors::DARK,
             card,
             header_icon,
             close_path: PathData::parse(CLOSE_ICON_PATH).expect("valid close icon path"),
@@ -625,6 +646,7 @@ impl FolderPopup {
             on_item_click: None,
             on_add_items: None,
             on_reorder: None,
+            on_item_action: None,
         }
     }
 
@@ -1422,6 +1444,19 @@ impl FolderPopup {
         }
     }
 
+    /// Sets the light/dark chrome theme used by popup context menus.
+    pub fn with_theme(mut self, theme: ThemeColors) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    /// Registers a callback invoked when the user picks an action from an
+    /// item's right-click context menu.
+    pub fn with_on_item_action(mut self, callback: impl FnMut(PopupItemAction) + 'static) -> Self {
+        self.on_item_action = Some(Box::new(callback));
+        self
+    }
+
     /// Registers a callback invoked when the user chooses "Add items…" from
     /// the header "…" menu, card context menu, or empty-state button.
     #[allow(dead_code)] // Wired in Phase 6 pickers and tests.
@@ -1595,6 +1630,7 @@ impl FolderPopup {
         folder: FolderDef,
         grid: PopupGrid,
         appearance: GlassAppearance,
+        theme: ThemeColors,
         animations: AnimationSettings,
         show_missing_badge: bool,
         anchor_px: RectInt,
@@ -1602,6 +1638,7 @@ impl FolderPopup {
         on_item_click: impl FnMut(FolderItem) + 'static,
         on_reorder: impl FnMut(usize, usize) + 'static,
         on_add_items: impl FnMut() + 'static,
+        on_item_action: impl FnMut(PopupItemAction) + 'static,
     ) -> WinResult<LayeredWindow> {
         let (work_area, monitor_bounds, dpi_scale) = monitor_for_rect(anchor_px);
         let geometry = PopupGeometry::compute_for_stage(
@@ -1634,11 +1671,13 @@ impl FolderPopup {
         let title = format!("GlassFolders – {}", folder.name);
         let popup = Self::new(folder, geometry, appearance, snapshot)
             .with_stage_bounds(anchor_px, work_area, monitor_bounds)
+            .with_theme(theme)
             .with_animations(animations)
             .with_show_missing_badge(show_missing_badge)
             .with_callbacks(on_close, on_item_click)
             .with_on_reorder(on_reorder)
-            .with_on_add_items(on_add_items);
+            .with_on_add_items(on_add_items)
+            .with_on_item_action(on_item_action);
         let options = WindowOptions {
             title: &title,
             x: geometry.window_x,
@@ -1878,24 +1917,49 @@ impl FolderPopup {
         true
     }
 
-    fn show_card_menu(&mut self, ctx: &WindowContext, screen_x: i32, screen_y: i32) {
+    fn build_card_menu_items(&self) -> Vec<GlassMenuItem> {
         let expand_label = if self.expanded {
             "Show fewer"
         } else {
             "Show more"
         };
         let expand_enabled = self.can_expand() || self.expanded;
-        let items = vec![
-            NativeMenuItem::action(CARD_MENU_ADD_ITEMS, "Add items…"),
-            NativeMenuItem::Action {
-                id: CARD_MENU_TOGGLE_EXPAND,
-                label: expand_label.to_owned(),
-                checked: false,
-                enabled: expand_enabled,
-            },
+        vec![
+            GlassMenuItem::action(CARD_MENU_ADD_ITEMS, "Add items…"),
+            GlassMenuItem::action_enabled(CARD_MENU_TOGGLE_EXPAND, expand_label, expand_enabled),
+        ]
+    }
+
+    fn build_item_menu_items(item: &FolderItem) -> Vec<GlassMenuItem> {
+        let mut items = vec![
+            GlassMenuItem::action(ITEM_MENU_OPEN, "Open"),
+            GlassMenuItem::action_enabled(
+                ITEM_MENU_OPEN_LOCATION,
+                "Open file location",
+                item.item_type != FolderItemType::Url,
+            ),
+            GlassMenuItem::Separator,
+            GlassMenuItem::action(ITEM_MENU_RENAME, "Rename..."),
+            GlassMenuItem::action(ITEM_MENU_CHANGE_ICON, "Change icon..."),
         ];
+        if item
+            .custom_icon_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty())
+        {
+            items.push(GlassMenuItem::action(ITEM_MENU_RESET_ICON, "Reset icon"));
+        }
+        items.push(GlassMenuItem::action(
+            ITEM_MENU_REMOVE,
+            "Remove from folder",
+        ));
+        items
+    }
+
+    fn show_card_menu(&mut self, ctx: &WindowContext, screen_x: i32, screen_y: i32) {
+        let items = self.build_card_menu_items();
         self.is_showing_dialog = true;
-        let chosen = show_popup_menu(ctx.hwnd(), screen_x, screen_y, &items);
+        let chosen = show_glass_menu(Some(ctx.hwnd()), screen_x, screen_y, &items, self.theme);
         self.is_showing_dialog = false;
         match chosen {
             Some(CARD_MENU_ADD_ITEMS) => {
@@ -1904,6 +1968,58 @@ impl FolderPopup {
                 }
             }
             Some(CARD_MENU_TOGGLE_EXPAND) => self.toggle_expanded(ctx),
+            _ => {}
+        }
+    }
+
+    fn show_item_menu(
+        &mut self,
+        ctx: &WindowContext,
+        local_idx: usize,
+        screen_x: i32,
+        screen_y: i32,
+    ) {
+        let (page_start, _) = self.page_slice();
+        let Some(item) = self.folder.items.get(page_start + local_idx).cloned() else {
+            return;
+        };
+        let items = Self::build_item_menu_items(&item);
+        self.is_showing_dialog = true;
+        let chosen = show_glass_menu(Some(ctx.hwnd()), screen_x, screen_y, &items, self.theme);
+        self.is_showing_dialog = false;
+        match chosen {
+            Some(ITEM_MENU_OPEN) => {
+                if let Some(cb) = self.on_item_click.as_mut() {
+                    cb(item);
+                }
+                self.dismiss(ctx);
+            }
+            Some(ITEM_MENU_OPEN_LOCATION) => {
+                if let Some(cb) = self.on_item_action.as_mut() {
+                    cb(PopupItemAction::OpenLocation(item));
+                }
+                self.dismiss(ctx);
+            }
+            Some(ITEM_MENU_RENAME) => {
+                if let Some(cb) = self.on_item_action.as_mut() {
+                    cb(PopupItemAction::Rename(item));
+                }
+            }
+            Some(ITEM_MENU_CHANGE_ICON) => {
+                if let Some(cb) = self.on_item_action.as_mut() {
+                    cb(PopupItemAction::ChangeIcon(item));
+                }
+            }
+            Some(ITEM_MENU_RESET_ICON) => {
+                if let Some(cb) = self.on_item_action.as_mut() {
+                    cb(PopupItemAction::ResetIcon(item));
+                }
+            }
+            Some(ITEM_MENU_REMOVE) => {
+                if let Some(cb) = self.on_item_action.as_mut() {
+                    cb(PopupItemAction::Remove(item));
+                }
+            }
             _ => {}
         }
     }
@@ -2219,11 +2335,13 @@ impl WindowHandler for FolderPopup {
             }
         }
         if button == MouseButton::Right {
-            if let Some((dx, dy)) = self.geometry.dip_to_design(x, y)
-                && self.hit_item(dx, dy).is_none()
-            {
+            if let Some((dx, dy)) = self.geometry.dip_to_design(x, y) {
                 let (sx, sy) = ctx.cursor_pos_screen();
-                self.show_card_menu(ctx, sx, sy);
+                if let Some(local_idx) = self.hit_item(dx, dy) {
+                    self.show_item_menu(ctx, local_idx, sx, sy);
+                } else {
+                    self.show_card_menu(ctx, sx, sy);
+                }
             }
             return;
         }
@@ -3789,5 +3907,49 @@ mod tests {
             !is_amber(badge_sample_px(&win_off, 0)),
             "disabled setting must suppress missing badge"
         );
+    }
+
+    #[test]
+    fn item_menu_structure_matches_csharp_for_url_and_custom_icon() {
+        let url_item = FolderItem {
+            id: "u1".to_owned(),
+            display_name: "Docs".to_owned(),
+            item_type: FolderItemType::Url,
+            target_path: "https://example.com".to_owned(),
+            ..Default::default()
+        };
+        let url_menu = FolderPopup::build_item_menu_items(&url_item);
+        assert_eq!(url_menu.len(), 6);
+        assert!(matches!(
+            &url_menu[1],
+            GlassMenuItem::Action {
+                label,
+                enabled: false,
+                ..
+            } if label == "Open file location"
+        ));
+
+        let custom_item = FolderItem {
+            id: "f1".to_owned(),
+            display_name: "Tool".to_owned(),
+            item_type: FolderItemType::Executable,
+            target_path: "notepad.exe".to_owned(),
+            custom_icon_path: Some(r"C:\icons\tool.png".to_owned()),
+            ..Default::default()
+        };
+        let custom_menu = FolderPopup::build_item_menu_items(&custom_item);
+        assert_eq!(custom_menu.len(), 7);
+        assert!(matches!(
+            &custom_menu[1],
+            GlassMenuItem::Action {
+                label,
+                enabled: true,
+                ..
+            } if label == "Open file location"
+        ));
+        assert!(matches!(
+            &custom_menu[5],
+            GlassMenuItem::Action { label, .. } if label == "Reset icon"
+        ));
     }
 }

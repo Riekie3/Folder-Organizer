@@ -35,6 +35,7 @@ use args::CommandLine;
 use desktop::{DesktopHost, DesktopHostKind, DesktopSurface, create_desktop_host};
 use gf_core::config::{AppPaths, ConfigurationManager};
 use gf_core::folders::FolderManager;
+use gf_core::icons::ItemIconFiles;
 use gf_core::layout::{
     DesktopGrid, FolderTileMetrics, MonitorDisplacementManager, RectInt, TileLayout,
     TileLayoutStore,
@@ -47,6 +48,7 @@ use gf_core::popup::PopupGrid;
 use gf_ui::anim::AnimationService;
 use gf_ui::appearance::AppearanceService;
 use gf_ui::glass::window::{GlassWindow, GlassWindowOptions};
+use gf_ui::menu::{GlassMenuItem, show_glass_menu};
 use gf_ui::window::LayeredWindow;
 use gf_win::clock::LocalTimeClock;
 use gf_win::com::{ComApartment, OleApartment};
@@ -55,15 +57,15 @@ use gf_win::drop_target::{FileDropEvent, FileDropRegistration, register_file_dro
 use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, kill_timer, post_message, run_message_loop_with, set_timer,
 };
-use gf_win::native_menu::{NativeMenuItem, show_popup_menu};
 use gf_win::shell::dialogs::{
-    add_applications_options, add_files_options, add_folders_options, pick_open_paths,
-    popup_add_items_options,
+    add_applications_options, add_files_options, add_folders_options, change_item_icon_options,
+    choose_folder_picture_options, pick_open_paths, popup_add_items_options,
 };
 use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
 use gf_win::shell::shortcut::ShellShortcutResolver;
 use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
+use gf_win::wic::max_frame_dimension;
 use icon_cache::{IconCacheService, LoadedItemIcon};
 use monitors::{
     MONITOR_DEBOUNCE_TIMER_ID, MonitorService, apply_monitors_changed, register_folder_placement,
@@ -72,7 +74,7 @@ use placement::{
     TILE_SETTLE_TIMER_ID, TileSettle, collect_obstacles, find_free_spot, has_restored_position,
     migrate_layout_to_v2, move_folder_to_monitor, save_position, snap_dropped_position, window_px,
 };
-use popup::FolderPopup;
+use popup::{FolderPopup, PopupItemAction};
 use recovery::{ExplorerRecoveryDriver, RECOVERY_TIMER_ID, verify_all_surfaces};
 use tile::{FALLBACK_CELL_HEIGHT_DIP, FALLBACK_CELL_WIDTH_DIP, FolderTile};
 use wallpaper::{BACKDROP_REFRESH_DELAY_MS, BACKDROP_REFRESH_TIMER_ID, WallpaperService};
@@ -100,21 +102,41 @@ const WM_APP_POPUP_DROP_ENTER: u32 = WM_APP + 0x21;
 const WM_APP_POPUP_DROP_LEAVE: u32 = WM_APP + 0x22;
 const WM_APP_POPUP_FILES_DROPPED: u32 = WM_APP + 0x23;
 const WM_APP_POPUP_ADD_ITEMS: u32 = WM_APP + 0x24;
+const WM_APP_POPUP_ITEM_ACTION: u32 = WM_APP + 0x25;
 
 const MENU_CMD_OPEN: u32 = 1;
-const MENU_CMD_ADD_APPLICATION: u32 = 2;
-const MENU_CMD_ADD_FILES: u32 = 3;
-const MENU_CMD_ADD_FOLDERS: u32 = 4;
+const MENU_CMD_RENAME: u32 = 2;
+const MENU_CMD_ADD_APPLICATION: u32 = 3;
+const MENU_CMD_ADD_FILES: u32 = 4;
+const MENU_CMD_ADD_FOLDERS: u32 = 5;
+const MENU_CMD_APPEARANCE: u32 = 6;
+const MENU_CMD_DELETE: u32 = 7;
+const MENU_CMD_SETTINGS: u32 = 8;
 const MENU_CMD_SIZE_SMALL: u32 = 10;
 const MENU_CMD_SIZE_MEDIUM: u32 = 11;
 const MENU_CMD_SIZE_LARGE: u32 = 12;
+const MENU_CMD_CHOOSE_PICTURE: u32 = 20;
+const MENU_CMD_REMOVE_PICTURE: u32 = 21;
 const MENU_CMD_EXIT: u32 = 99;
+const MENU_CMD_GLYPH_BASE: u32 = 500;
 const MENU_CMD_MOVE_MONITOR_BASE: u32 = 1000;
+
+const FOLDER_GLYPHS: &[&str] = &[
+    "Folder",
+    "Briefcase",
+    "Games",
+    "Music",
+    "Photo",
+    "Code",
+    "Cloud",
+    "Star",
+];
 
 type PendingDrops = Arc<Mutex<Vec<(usize, Vec<PathBuf>)>>>;
 type PendingTilePoint = Arc<Mutex<Option<(usize, i32, i32)>>>;
 type PendingReorders = Arc<Mutex<Vec<(String, usize, usize)>>>;
 type PendingPopupDrops = Arc<Mutex<Vec<Vec<PathBuf>>>>;
+type PendingItemActions = Arc<Mutex<Vec<PopupItemAction>>>;
 
 /// Open popup state: `_drop_reg` is declared before `window` so `RevokeDragDrop`
 /// runs while the popup HWND is still alive.
@@ -287,6 +309,8 @@ fn run_ui(
     let folders = select_visible_folders(&folder_manager);
     let grid = PopupGrid::from_settings(&settings);
     let appearance = GlassAppearance::from_settings(&settings);
+    let mut appearance_service = AppearanceService::new();
+    appearance_service.apply(&settings);
     let mut anim_service = AnimationService::new();
     anim_service.set_settings(settings.animation.clone());
     let mut icon_cache = IconCacheService::new(paths.icon_cache_dir().to_path_buf());
@@ -297,6 +321,7 @@ fn run_ui(
     let pending_context_menu: PendingTilePoint = Arc::new(Mutex::new(None));
     let pending_reorders: PendingReorders = Arc::new(Mutex::new(Vec::new()));
     let pending_popup_drops: PendingPopupDrops = Arc::new(Mutex::new(Vec::new()));
+    let pending_item_actions: PendingItemActions = Arc::new(Mutex::new(Vec::new()));
 
     let layout_path = paths
         .base_app_data_dir()
@@ -399,12 +424,15 @@ fn run_ui(
             let close_hwnd = dispatch_hwnd;
             let reorder_hwnd = dispatch_hwnd;
             let add_hwnd = dispatch_hwnd;
+            let action_hwnd = dispatch_hwnd;
             let reorder_folder_id = folder.id.clone();
             let reorder_queue = Arc::clone(&pending_reorders);
+            let action_queue = Arc::clone(&pending_item_actions);
             match FolderPopup::open(
                 folder.clone(),
                 grid,
                 appearance,
+                *appearance_service.colors(),
                 settings.animation.clone(),
                 settings.check_missing_targets,
                 anchor,
@@ -422,6 +450,13 @@ fn run_ui(
                 },
                 move || {
                     let _ = post_message(add_hwnd, WM_APP_POPUP_ADD_ITEMS, WPARAM(0), LPARAM(0));
+                },
+                move |action| {
+                    if let Ok(mut guard) = action_queue.lock() {
+                        guard.push(action);
+                    }
+                    let _ =
+                        post_message(action_hwnd, WM_APP_POPUP_ITEM_ACTION, WPARAM(0), LPARAM(0));
                 },
             ) {
                 Ok(popup_window) => {
@@ -694,6 +729,173 @@ fn run_ui(
                 }
             }
         }
+        WM_APP_POPUP_ITEM_ACTION => {
+            let actions: Vec<PopupItemAction> = pending_item_actions
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            for action in actions {
+                match action {
+                    PopupItemAction::OpenLocation(item) => {
+                        let _ = ShellLauncher::open_location(&item);
+                    }
+                    PopupItemAction::Rename(_item) => {
+                        log.log_debug("Item rename prompt wired in R7.3");
+                    }
+                    PopupItemAction::ChangeIcon(item) => {
+                        if let Some(open) = active_popup.as_ref()
+                            && let Some(surface) = tile_surfaces.get(open.tile_index)
+                        {
+                            let folder_id = surface.id().to_owned();
+                            let _ = open
+                                .window
+                                .with_handler::<FolderPopup, _>(|p| p.set_showing_dialog(true));
+                            let picked = pick_open_paths(
+                                Some(open.window.hwnd()),
+                                &change_item_icon_options(&item.display_name),
+                            );
+                            let _ = open
+                                .window
+                                .with_handler::<FolderPopup, _>(|p| p.set_showing_dialog(false));
+                            open.window.show();
+                            if let Ok(chosen) = picked
+                                && let Some(src) = chosen.first()
+                            {
+                                let item_icons_dir = paths.item_icons_dir();
+                                match ItemIconFiles::store(src, &item.id, &item_icons_dir) {
+                                    Ok(copy) => {
+                                        if max_frame_dimension(&copy).is_ok()
+                                            && folder_manager.set_item_icon(
+                                                &folder_id,
+                                                &item.id,
+                                                Some(copy.to_string_lossy().as_ref()),
+                                            )
+                                        {
+                                            icon_cache.trim_memory_cache();
+                                            if let Some(updated) =
+                                                folder_manager.get_folder(&folder_id).cloned()
+                                            {
+                                                let _ =
+                                                    open.window.with_handler_ctx::<FolderPopup, _>(
+                                                        |p, ctx| {
+                                                            p.refresh_folder(updated.clone(), ctx);
+                                                        },
+                                                    );
+                                                let dpi_scale =
+                                                    f64::from(open.window.dpi().max(96)) / 96.0;
+                                                let icon_px = (appearance.icon_size * dpi_scale)
+                                                    .round()
+                                                    .max(16.0)
+                                                    as u32;
+                                                if let Some(updated_item) =
+                                                    updated.items.iter().find(|i| i.id == item.id)
+                                                    && let Some(icon) = icon_cache
+                                                        .try_get_cached(updated_item, icon_px)
+                                                {
+                                                    let _ = open
+                                                        .window
+                                                        .with_handler::<FolderPopup, _>(|p| {
+                                                            p.set_item_icon(item.id.clone(), icon)
+                                                        });
+                                                }
+                                                open.window.invalidate();
+                                            }
+                                            log.log_info(&format!(
+                                                "Item '{}' now shows a chosen icon",
+                                                item.display_name
+                                            ));
+                                        } else {
+                                            ItemIconFiles::delete_copy(
+                                                Some(copy.to_string_lossy().as_ref()),
+                                                &item_icons_dir,
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        log.log_warn(
+                                            &format!(
+                                                "Icon for '{}' rejected: {err}",
+                                                item.display_name
+                                            ),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PopupItemAction::ResetIcon(item) => {
+                        if let Some(open) = active_popup.as_ref()
+                            && let Some(surface) = tile_surfaces.get(open.tile_index)
+                        {
+                            let folder_id = surface.id().to_owned();
+                            if folder_manager.set_item_icon(&folder_id, &item.id, None) {
+                                icon_cache.trim_memory_cache();
+                                if let Some(updated) =
+                                    folder_manager.get_folder(&folder_id).cloned()
+                                {
+                                    let _ =
+                                        open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
+                                            p.refresh_folder(updated.clone(), ctx);
+                                        });
+                                    let dpi_scale = f64::from(open.window.dpi().max(96)) / 96.0;
+                                    let icon_px =
+                                        (appearance.icon_size * dpi_scale).round().max(16.0) as u32;
+                                    if let Some(updated_item) =
+                                        updated.items.iter().find(|i| i.id == item.id)
+                                    {
+                                        if let Some(icon) =
+                                            icon_cache.try_get_cached(updated_item, icon_px)
+                                        {
+                                            let _ =
+                                                open.window.with_handler::<FolderPopup, _>(|p| {
+                                                    p.set_item_icon(item.id.clone(), icon);
+                                                });
+                                        } else {
+                                            icon_cache.load_missing(
+                                                vec![updated_item.clone()],
+                                                icon_px,
+                                                dispatch_hwnd,
+                                                WM_APP_ICON_READY,
+                                                Arc::clone(&pending_icons),
+                                            );
+                                        }
+                                    }
+                                    open.window.invalidate();
+                                }
+                            }
+                        }
+                    }
+                    PopupItemAction::Remove(item) => {
+                        if let Some(open) = active_popup.as_ref()
+                            && let Some(surface) = tile_surfaces.get(open.tile_index)
+                        {
+                            let folder_id = surface.id().to_owned();
+                            if folder_manager.remove_item(&folder_id, &item.id)
+                                && let Some(updated) =
+                                    folder_manager.get_folder(&folder_id).cloned()
+                            {
+                                let _ = open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
+                                    p.refresh_folder(updated.clone(), ctx);
+                                });
+                                open.window.invalidate();
+                                if let Some(win) = surface.window() {
+                                    let _ = win.with_handler::<FolderTile, _>(|tile| {
+                                        let m = tile.metrics();
+                                        tile.apply(&updated, m, settings.show_item_count);
+                                    });
+                                    win.invalidate();
+                                }
+                                log.log_info(&format!(
+                                    "Removed '{}' from '{}'",
+                                    item.display_name, updated.name
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         WM_APP_TILE_DROP_ENTER => {
             set_tile_drag_over(&tile_surfaces, wparam.0, true);
         }
@@ -834,6 +1036,36 @@ fn run_ui(
                         .get_placement(&folder_id)
                         .map(|p| p.home_monitor_key.clone());
                     let monitors_list: Vec<_> = monitor_service.monitors().to_vec();
+                    let has_picture = folder
+                        .custom_icon_path
+                        .as_deref()
+                        .is_some_and(|p| !p.is_empty());
+                    let mut change_icon_items: Vec<GlassMenuItem> = FOLDER_GLYPHS
+                        .iter()
+                        .enumerate()
+                        .map(|(gi, &glyph)| {
+                            let label = if glyph == "Folder" {
+                                "Plain folder"
+                            } else {
+                                glyph
+                            };
+                            GlassMenuItem::checkable(
+                                MENU_CMD_GLYPH_BASE + gi as u32,
+                                label,
+                                !has_picture && folder.glyph == glyph,
+                            )
+                        })
+                        .collect();
+                    change_icon_items.push(GlassMenuItem::Separator);
+                    change_icon_items.push(GlassMenuItem::action(
+                        MENU_CMD_CHOOSE_PICTURE,
+                        "Choose Picture...",
+                    ));
+                    change_icon_items.push(GlassMenuItem::action_enabled(
+                        MENU_CMD_REMOVE_PICTURE,
+                        "Remove Picture",
+                        has_picture,
+                    ));
                     let monitor_items = monitors_list
                         .iter()
                         .enumerate()
@@ -841,7 +1073,7 @@ fn run_ui(
                             let checked = current_home
                                 .as_deref()
                                 .is_some_and(|k| k.eq_ignore_ascii_case(&mon.key));
-                            NativeMenuItem::checkable(
+                            GlassMenuItem::checkable(
                                 MENU_CMD_MOVE_MONITOR_BASE + mi as u32,
                                 &mon.name,
                                 checked,
@@ -849,39 +1081,48 @@ fn run_ui(
                         })
                         .collect();
                     let size_items = vec![
-                        NativeMenuItem::checkable(
+                        GlassMenuItem::checkable(
                             MENU_CMD_SIZE_SMALL,
                             "Small",
                             folder.size == FolderSize::Small,
                         ),
-                        NativeMenuItem::checkable(
+                        GlassMenuItem::checkable(
                             MENU_CMD_SIZE_MEDIUM,
                             "Medium",
                             folder.size == FolderSize::Medium,
                         ),
-                        NativeMenuItem::checkable(
+                        GlassMenuItem::checkable(
                             MENU_CMD_SIZE_LARGE,
                             "Large",
                             folder.size == FolderSize::Large,
                         ),
                     ];
                     let add_file_folder_items = vec![
-                        NativeMenuItem::action(MENU_CMD_ADD_FILES, "Files..."),
-                        NativeMenuItem::action(MENU_CMD_ADD_FOLDERS, "Folder..."),
+                        GlassMenuItem::action(MENU_CMD_ADD_FILES, "Files..."),
+                        GlassMenuItem::action(MENU_CMD_ADD_FOLDERS, "Folder..."),
                     ];
                     let menu = vec![
-                        NativeMenuItem::action(MENU_CMD_OPEN, "Open"),
-                        NativeMenuItem::Separator,
-                        NativeMenuItem::action(MENU_CMD_ADD_APPLICATION, "Add Application..."),
-                        NativeMenuItem::submenu("Add File or Folder", add_file_folder_items),
-                        NativeMenuItem::Separator,
-                        NativeMenuItem::submenu("Size", size_items),
-                        NativeMenuItem::submenu("Move to Monitor", monitor_items),
-                        NativeMenuItem::Separator,
-                        NativeMenuItem::action(MENU_CMD_EXIT, "Exit GlassFolders"),
+                        GlassMenuItem::action(MENU_CMD_OPEN, "Open"),
+                        GlassMenuItem::action(MENU_CMD_RENAME, "Rename..."),
+                        GlassMenuItem::submenu("Change Icon", change_icon_items),
+                        GlassMenuItem::action(MENU_CMD_ADD_APPLICATION, "Add Application..."),
+                        GlassMenuItem::submenu("Add File or Folder", add_file_folder_items),
+                        GlassMenuItem::action(MENU_CMD_APPEARANCE, "Appearance..."),
+                        GlassMenuItem::submenu("Size", size_items),
+                        GlassMenuItem::submenu("Move to Monitor", monitor_items),
+                        GlassMenuItem::action(MENU_CMD_DELETE, "Delete Folder"),
+                        GlassMenuItem::Separator,
+                        GlassMenuItem::action(MENU_CMD_SETTINGS, "Settings..."),
+                        GlassMenuItem::action(MENU_CMD_EXIT, "Exit GlassFolders"),
                     ];
 
-                    if let Some(cmd) = show_popup_menu(dispatch_hwnd, sx, sy, &menu) {
+                    if let Some(cmd) = show_glass_menu(
+                        Some(dispatch_hwnd),
+                        sx,
+                        sy,
+                        &menu,
+                        *appearance_service.colors(),
+                    ) {
                         match cmd {
                             MENU_CMD_OPEN => {
                                 let _ = post_message(
@@ -890,6 +1131,102 @@ fn run_ui(
                                     WPARAM(index),
                                     LPARAM(0),
                                 );
+                            }
+                            MENU_CMD_RENAME | MENU_CMD_APPEARANCE | MENU_CMD_DELETE
+                            | MENU_CMD_SETTINGS => {
+                                log.log_debug(&format!(
+                                    "Menu action {cmd} for '{}' wired in Phase 7/8 dialogs",
+                                    folder.name
+                                ));
+                            }
+                            MENU_CMD_CHOOSE_PICTURE => {
+                                if let Ok(picked) = pick_open_paths(
+                                    None,
+                                    &choose_folder_picture_options(&folder.name),
+                                ) && let Some(src) = picked.first()
+                                    && max_frame_dimension(src).is_ok()
+                                {
+                                    let dir = paths.folder_icons_dir();
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let ext = src
+                                        .extension()
+                                        .and_then(|s| s.to_str())
+                                        .map(|s| format!(".{}", s.to_ascii_lowercase()))
+                                        .unwrap_or_else(|| ".png".to_owned());
+                                    let stamp = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_nanos())
+                                        .unwrap_or(0);
+                                    let dst = dir.join(format!("{folder_id}-{stamp}{ext}"));
+                                    if std::fs::copy(src, &dst).is_ok() {
+                                        let old = folder.custom_icon_path.clone();
+                                        if folder_manager.set_custom_icon(
+                                            &folder_id,
+                                            Some(dst.to_string_lossy().as_ref()),
+                                        ) && let Some(updated) =
+                                            folder_manager.get_folder(&folder_id)
+                                        {
+                                            if let Some(old_path) = old {
+                                                ItemIconFiles::delete_copy(Some(&old_path), &dir);
+                                            }
+                                            if let Some(win) = surface.window() {
+                                                let _ = win.with_handler::<FolderTile, _>(|t| {
+                                                    let m = t.metrics();
+                                                    t.apply(updated, m, settings.show_item_count);
+                                                });
+                                                win.invalidate();
+                                            }
+                                            log.log_info(&format!(
+                                                "Folder '{}' now shows a picture",
+                                                updated.name
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            MENU_CMD_REMOVE_PICTURE => {
+                                let old = folder.custom_icon_path.clone();
+                                if folder_manager.set_custom_icon(&folder_id, None)
+                                    && let Some(updated) = folder_manager.get_folder(&folder_id)
+                                {
+                                    if let Some(old_path) = old {
+                                        ItemIconFiles::delete_copy(
+                                            Some(&old_path),
+                                            &paths.folder_icons_dir(),
+                                        );
+                                    }
+                                    if let Some(win) = surface.window() {
+                                        let _ = win.with_handler::<FolderTile, _>(|t| {
+                                            let m = t.metrics();
+                                            t.apply(updated, m, settings.show_item_count);
+                                        });
+                                        win.invalidate();
+                                    }
+                                }
+                            }
+                            g if (MENU_CMD_GLYPH_BASE
+                                ..MENU_CMD_GLYPH_BASE + FOLDER_GLYPHS.len() as u32)
+                                .contains(&g) =>
+                            {
+                                let glyph = FOLDER_GLYPHS[(g - MENU_CMD_GLYPH_BASE) as usize];
+                                let old = folder.custom_icon_path.clone();
+                                if folder_manager.set_folder_glyph(&folder_id, glyph)
+                                    && let Some(updated) = folder_manager.get_folder(&folder_id)
+                                {
+                                    if let Some(old_path) = old {
+                                        ItemIconFiles::delete_copy(
+                                            Some(&old_path),
+                                            &paths.folder_icons_dir(),
+                                        );
+                                    }
+                                    if let Some(win) = surface.window() {
+                                        let _ = win.with_handler::<FolderTile, _>(|t| {
+                                            let m = t.metrics();
+                                            t.apply(updated, m, settings.show_item_count);
+                                        });
+                                        win.invalidate();
+                                    }
+                                }
                             }
                             MENU_CMD_ADD_APPLICATION
                             | MENU_CMD_ADD_FILES

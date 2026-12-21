@@ -7,6 +7,7 @@ pub mod controls;
 pub mod geometry;
 pub mod glass;
 pub mod graphics;
+pub mod menu;
 pub mod text;
 pub mod theme;
 pub mod widget;
