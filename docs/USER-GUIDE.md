@@ -4,6 +4,19 @@ Welcome to **GlassFolders**, a native Windows 11 desktop organizer that brings e
 
 ---
 
+## What's new in 2.0
+
+GlassFolders 2.0 is rebuilt as a native app. It looks and works the same, and everything you have carries over.
+
+- **Nothing else to install.** It is one small program and no longer needs .NET.
+- **Faster and lighter.** Folders appear in about half a second, and it uses about a third of the memory.
+- **Same data.** Your folders, settings, positions, icons and backups are used as they are, and backups work both ways with 1.4.0.
+- **Hints.** Resting the pointer on a desktop folder, an item, or a popup button shows a short hint.
+- **Smoother popups.** A popup grows out of its folder without a flash.
+- **Safer.** Reset to Defaults stops if it cannot save a safety backup first, and a folders file that cannot be read is kept as `folders.json.unreadable` instead of being lost.
+
+---
+
 ## Table of Contents
 1. [Getting Started](#getting-started)
 2. [Folder Basics](#folder-basics)
@@ -23,11 +36,12 @@ Welcome to **GlassFolders**, a native Windows 11 desktop organizer that brings e
 - Run `GlassFolders-Setup-v<version>.exe`.
 - The installer installs per-user into `%LOCALAPPDATA%\Programs\GlassFolders` without requiring administrative privileges (UAC).
 - Optionally check **Start GlassFolders when Windows starts** during installation.
+- **Portable use:** put an empty file named `portable.flag` next to `GlassFolders.exe`. It then keeps all its data in a `data` folder beside it.
 
 ### Updating
 - From 1.4.0 on, GlassFolders checks GitHub once a day and asks before updating. **Update now** downloads and verifies the installer, installs it and opens GlassFolders again. Check at once with **Settings > About > Check for updates**, or turn the daily check off under **General**.
-- Version 2.0.0 installs over 1.4.0 and earlier in the same way. It no longer needs .NET; if no other program uses .NET 10, you can remove it in Windows' **Installed apps**.
-- Version 1.3.0 and earlier cannot update themselves. Update those by hand:
+- Version 2.0 and later install over 1.4.0 and earlier in the same way, and setup removes the old version's files. It no longer needs .NET; if no other program uses .NET 10, you can remove it in Windows' **Installed apps**.
+- Version 1.3.0 and earlier cannot update themselves. Update those by hand: download the new setup and run it over the installed copy.
 - Run the new setup over the installed copy. You do not need to uninstall the old version first.
 - Setup closes the running app cleanly, replaces the program files in place, and keeps your folders, layouts, settings and custom icons. Your **Start with Windows** and desktop shortcut choices are remembered.
 - If GlassFolders cannot close by itself, Setup asks you to close it before continuing, so files that are still in use are never overwritten.
@@ -50,6 +64,7 @@ Folders appear on your desktop as coloured folders with a white glyph, lined up 
 ### Opening a Folder
 - Click any folder tile on your desktop. Its popup grows out of the folder and opens beside it.
 - Click outside the popup, click ✕, or press `Escape` to close it.
+- Rest the pointer on a folder, an item or a button for a moment to see a hint. A warning mark on an item means its file or program was not found.
 - With more items than fit, change page with the mouse wheel, the left and right arrow keys, or the dots at the bottom.
 - Once an icon has focus, the arrow keys move between icons, `Home` and `End` go to the first and last icon on the page, and `Enter` opens the focused icon. With no icon focused, `Left`/`Right` and `Home`/`End` change pages.
 - Click the expand button in the header to show one more row per page. Click it again to go back.
@@ -68,7 +83,7 @@ Folders appear on your desktop as coloured folders with a white glyph, lined up 
 
 ### Changing a Folder's Look
 Right-click a folder:
-- **Change Icon:** pick another glyph, or **Choose Picture...** to show a picture instead of the folder. GlassFolders keeps its own copy of the picture and only ever displays it. **Remove Picture** goes back to the folder.
+- **Change Icon:** pick another glyph (each choice shows its picture, with **Plain folder** first), or **Choose Picture...** to show a picture instead of the folder. GlassFolders keeps its own copy of the picture and only ever displays it. **Remove Picture** goes back to the folder.
 - **Size:** Small, Medium or Large. The folder keeps its centre.
 - **Appearance...:** name, glyph, colour, style and size together, with a preview.
 - To show how many items each folder holds, turn on **Settings → General → Show how many items each folder holds**.
@@ -147,6 +162,7 @@ GlassFolders includes built-in relative coordinate mapping:
 - **Disconnecting Monitors**: When a secondary monitor is unplugged or powered down, GlassFolders automatically displaces its folders to your primary display so your shortcuts are never lost off-screen.
 - **Reconnecting Monitors**: As soon as Windows detects the secondary monitor again, displaced folders automatically jump back to their saved positions on that display.
 - **Heterogeneous DPI**: If you move folders between displays with different scale factors (e.g. 100% and 150%), folder dimensions and icons automatically rescale smoothly.
+- **Display changes**: When the scale, resolution or monitors change, folders move with it and fit the new icon grid a moment later. An open popup closes.
 
 ---
 
@@ -164,7 +180,7 @@ Open **Settings → Animations** to adjust motion dynamics:
   - Item Launch Bounce
   - Settings Dialog Fade
   - Dragging a folder and popup items
-- **Zero-Wakeup Architecture**: When animations are disabled, UI elements snap immediately without running background timer threads, guaranteeing 0.00% idle CPU usage.
+- **Zero-Wakeup Architecture**: No timer runs while nothing animates, so the idle processor use is zero.
 
 ---
 
@@ -220,9 +236,14 @@ Right-clicking the **GlassFolders System Tray Icon** provides instant access:
 - GlassFolders maintains rolling logs in:  
   `%LOCALAPPDATA%\GlassFolders\logs\glassfolders.log`
 - Up to 5 rolling files of 1 MB each are preserved.
+- A start that fails shows a message, and a crash is written to this log.
+
+### An Item Shows a Plain Icon
+- If an item was added from a desktop shortcut that has since been deleted, Windows has nothing to read its icon from. GlassFolders uses the icon it saved earlier, and shows a plain one if there is none. Right-click the item and choose **Change icon...** to give it a picture.
 
 ### Resetting to Defaults
-- If configuration files become corrupted, open **Settings → Backup & Restore** and click **Reset to Defaults**.
+- If configuration files become corrupted, open **Settings → Backup & Restore** and click **Reset to Defaults**. It saves a safety backup first and stops with "Reset failed" if it cannot, so nothing is erased.
+- A folders file that cannot be read is kept next to the new one as `folders.json.unreadable`.
 - Alternatively, launch GlassFolders with the `--reset` command line flag.
 
 ---
