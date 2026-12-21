@@ -17,8 +17,10 @@ use gf_core::layout::RectInt;
 use gf_core::model::{
     AnimationCategory, AnimationSettings, FolderDef, FolderItem, FolderItemType, GlassAppearance,
 };
-use gf_core::popup::{PopupGrid, PopupMetrics, PopupPaging, PopupPlacement};
-use gf_ui::anim::{ANIM_TICK_MS, ANIM_TIMER_ID, AnimationService, Animator};
+use gf_core::popup::{
+    PopupGrid, PopupMetrics, PopupMove, PopupNavigation, PopupPaging, PopupPlacement,
+};
+use gf_ui::anim::{ANIM_TICK_MS, ANIM_TIMER_ID, AnimationService, Animator, Ease, Track};
 use gf_ui::geometry::{PathData, folder_glyphs, icons};
 use gf_ui::glass::card::{GlassCard, SHADOW_MARGIN};
 use gf_ui::glass::snapshot::BackdropSnapshot;
@@ -34,11 +36,29 @@ use windows::core::Result as WinResult;
 
 use crate::tile::FolderIconView;
 
-/// Virtual-key code for Escape (`VK_ESCAPE`).
+/// Virtual-key codes handled by `FolderPopup::key_down`.
+const VK_TAB: u32 = 0x09;
+const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_SPACE: u32 = 0x20;
+const VK_PRIOR: u32 = 0x21; // PageUp
+const VK_NEXT: u32 = 0x22; // PageDown
+const VK_END: u32 = 0x23;
+const VK_HOME: u32 = 0x24;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
 
-/// Animation track key for `BtnMore` header hover fade (`0.0 <-> 1.0`, `120 ms`).
+/// Mouse wheel delta per page turn (`FolderPopup.WheelNotch = 120`).
+const WHEEL_NOTCH: i32 = 120;
+
+/// Animation track keys for `FolderPopup`.
 const MORE_BTN_TRACK_KEY: u64 = 10;
+const PAGE_OFFSET_TRACK_KEY: u64 = 11;
+const PAGE_OPACITY_TRACK_KEY: u64 = 12;
+const CARD_TOP_TRACK_KEY: u64 = 13;
+const CARD_HEIGHT_TRACK_KEY: u64 = 14;
 
 /// Native card-menu command IDs (temporary until R7.1's glass context menu).
 const CARD_MENU_ADD_ITEMS: u32 = 1;
@@ -130,8 +150,141 @@ impl PopupGeometry {
         }
     }
 
+    /// Computes stage window and card geometry for a popup that may expand from
+    /// `base_grid` to `base_grid.expanded()`, sizing the layered window once so
+    /// expand/collapse animations glide smoothly without recapturing the backdrop.
+    pub fn compute_for_stage(
+        item_count: usize,
+        base_grid: PopupGrid,
+        expanded: bool,
+        anchor_px: RectInt,
+        work_area_px: RectInt,
+        monitor_bounds_px: RectInt,
+        dpi_scale: f64,
+    ) -> Self {
+        let active_grid = if expanded {
+            base_grid.expanded()
+        } else {
+            base_grid
+        };
+        let visible_rows = PopupPaging::visible_rows(item_count as i32, active_grid);
+        let (card_screen_px, design_w, design_h, fit) = Self::place_card_for_grid(
+            visible_rows,
+            active_grid,
+            anchor_px,
+            work_area_px,
+            dpi_scale,
+        );
+
+        let largest_grid = if item_count as i32 > base_grid.page_size() {
+            base_grid.expanded()
+        } else {
+            base_grid
+        };
+        let largest_rows = PopupPaging::visible_rows(item_count as i32, largest_grid);
+        let (largest_card_px, _, _, _) = Self::place_card_for_grid(
+            largest_rows,
+            largest_grid,
+            anchor_px,
+            work_area_px,
+            dpi_scale,
+        );
+
+        let content = rect_union(rect_union(card_screen_px, largest_card_px), anchor_px);
+        let margin_px = (f64::from(SHADOW_MARGIN) * dpi_scale).round_ties_even() as i32;
+        let left = (content.left - margin_px).max(monitor_bounds_px.left);
+        let mut top = (content.top - margin_px).max(monitor_bounds_px.top);
+        let right = (content.right() + margin_px).min(monitor_bounds_px.right());
+        let bottom = (content.bottom() + margin_px).min(monitor_bounds_px.bottom());
+
+        // Windows treats a topmost window that fills a monitor as full-screen
+        // and hides the taskbar (`FolderPopup.PlaceWindow`).
+        if left == monitor_bounds_px.left
+            && top == monitor_bounds_px.top
+            && right == monitor_bounds_px.right()
+            && bottom == monitor_bounds_px.bottom()
+        {
+            top += 1;
+        }
+
+        let win_w_px = (right - left).max(1);
+        let win_h_px = (bottom - top).max(1);
+        let card_dips = Rect::from_xywh(
+            (card_screen_px.left - left) as f32 / dpi_scale as f32,
+            (card_screen_px.top - top) as f32 / dpi_scale as f32,
+            card_screen_px.width as f32 / dpi_scale as f32,
+            card_screen_px.height as f32 / dpi_scale as f32,
+        );
+
+        Self {
+            grid: active_grid,
+            visible_rows,
+            fit_scale: fit as f32,
+            dpi_scale,
+            design_width: design_w as f32,
+            design_height: design_h as f32,
+            card_screen_px,
+            window_x: left,
+            window_y: top,
+            window_width_dips: win_w_px as f32 / dpi_scale as f32,
+            window_height_dips: win_h_px as f32 / dpi_scale as f32,
+            card_dips,
+        }
+    }
+
+    fn place_card_for_grid(
+        rows: i32,
+        grid: PopupGrid,
+        anchor_px: RectInt,
+        work_area_px: RectInt,
+        dpi_scale: f64,
+    ) -> (RectInt, f64, f64, f64) {
+        let design_w = PopupMetrics::card_width(grid.columns);
+        let design_h = PopupMetrics::card_height(rows);
+        let fit = PopupMetrics::fit_scale(design_w, design_h, work_area_px, dpi_scale);
+        let card_w_px = (design_w * fit * dpi_scale).round_ties_even().max(1.0) as i32;
+        let card_h_px = (design_h * fit * dpi_scale).round_ties_even().max(1.0) as i32;
+        let card_px =
+            PopupPlacement::place(anchor_px, work_area_px, card_w_px, card_h_px, dpi_scale);
+        (card_px, design_w, design_h, fit)
+    }
+
+    /// Physical screen area to capture for the frosted backdrop, covering both
+    /// the current card and the expanded card (plus 24 DIPs overscan) clamped to
+    /// `monitor_bounds_px`.
+    pub fn capture_area_for_stage(
+        &self,
+        item_count: usize,
+        base_grid: PopupGrid,
+        anchor_px: RectInt,
+        work_area_px: RectInt,
+        monitor_bounds_px: RectInt,
+    ) -> RectInt {
+        let largest_grid = if item_count as i32 > base_grid.page_size() {
+            base_grid.expanded()
+        } else {
+            base_grid
+        };
+        let largest_rows = PopupPaging::visible_rows(item_count as i32, largest_grid);
+        let (largest_px, _, _, _) = Self::place_card_for_grid(
+            largest_rows,
+            largest_grid,
+            anchor_px,
+            work_area_px,
+            self.dpi_scale,
+        );
+        let area = rect_union(largest_px, self.card_screen_px);
+        let overscan = (CAPTURE_OVERSCAN_DIP * self.dpi_scale).round_ties_even() as i32;
+        let left = (area.left - overscan).max(monitor_bounds_px.left);
+        let top = (area.top - overscan).max(monitor_bounds_px.top);
+        let right = (area.right() + overscan).min(monitor_bounds_px.right());
+        let bottom = (area.bottom() + overscan).min(monitor_bounds_px.bottom());
+        RectInt::new(left, top, (right - left).max(1), (bottom - top).max(1))
+    }
+
     /// Physical screen area to capture for the frosted backdrop, expanding
     /// [`Self::card_screen_px`] by 24 DIPs and clamping to `monitor_bounds_px`.
+    #[allow(dead_code)]
     pub fn capture_area(&self, monitor_bounds_px: RectInt) -> RectInt {
         let overscan = (CAPTURE_OVERSCAN_DIP * self.dpi_scale).round_ties_even() as i32;
         let left = (self.card_screen_px.left - overscan).max(monitor_bounds_px.left);
@@ -185,6 +338,31 @@ impl PopupGeometry {
         )
     }
 
+    /// Page-dot hit rectangle in `PopupMetrics` design space (`21 x 22` around
+    /// each 10-unit dot, matching `Padding(5.5, 6, 5.5, 6)` in `FolderPopup.xaml.cs`).
+    pub fn page_dot_design_rect(&self, page: usize, total_pages: usize) -> Rect {
+        let dot_w = 21.0f32;
+        let dot_h = 22.0f32;
+        let total_w = dot_w * total_pages as f32;
+        let start_x = (self.design_width - total_w) * 0.5;
+        let footer_top = self.design_height - PopupMetrics::FOOTER_HEIGHT as f32;
+        Rect::from_xywh(
+            start_x + page as f32 * dot_w,
+            footer_top + 10.0,
+            dot_w,
+            dot_h,
+        )
+    }
+
+    /// Design-space bounding rectangle of `GridHost` (clipped during page slides).
+    pub fn grid_host_design_rect(&self) -> Rect {
+        let left = PopupMetrics::GRID_LEFT as f32;
+        let top = (PopupMetrics::HEADER_HEIGHT + PopupMetrics::GRID_TOP_GAP) as f32;
+        let width = self.grid.columns.max(1) as f32 * PopupMetrics::CELL_WIDTH as f32;
+        let height = self.visible_rows.max(1) as f32 * PopupMetrics::CELL_HEIGHT as f32;
+        Rect::from_xywh(left, top, width, height)
+    }
+
     /// Converts window DIPs `(x, y)` to `PopupMetrics` design-space coordinates,
     /// returning `None` if outside the card.
     pub fn dip_to_design(&self, x: f32, y: f32) -> Option<(f32, f32)> {
@@ -214,8 +392,19 @@ enum HeaderButton {
 pub struct FolderPopup {
     folder: FolderDef,
     base_grid: PopupGrid,
+    anchor_px: RectInt,
+    work_area_px: RectInt,
+    monitor_bounds_px: RectInt,
     expanded: bool,
+    current_page: i32,
+    wheel_delta: i32,
     geometry: PopupGeometry,
+    /// Animated card top & height in window DIPs during expand/collapse (`WindowTransition`).
+    anim_card_top_dips: f32,
+    anim_card_height_dips: f32,
+    /// Page slide X offset in design units and fade opacity (`PageTransition`).
+    page_offset_x: f32,
+    page_opacity: f32,
     appearance: GlassAppearance,
     card: GlassCard,
     header_icon: FolderIconView,
@@ -234,6 +423,9 @@ pub struct FolderPopup {
     pressed_header: Option<HeaderButton>,
     hovered_item: Option<usize>,
     pressed_item: Option<usize>,
+    focused_item: Option<usize>,
+    hovered_dot: Option<usize>,
+    pressed_dot: Option<usize>,
     is_showing_dialog: bool,
     closing_signaled: bool,
     on_close: Option<Box<dyn FnMut()>>,
@@ -256,10 +448,21 @@ impl FolderPopup {
         card.set_backdrop(snapshot);
 
         let header_icon = FolderIconView::from_folder(&folder);
+        let default_work = RectInt::new(0, 0, 1920, 1040);
+        let default_mon = RectInt::new(0, 0, 1920, 1080);
         Self {
             folder,
             base_grid: geometry.grid,
+            anchor_px: geometry.card_screen_px,
+            work_area_px: default_work,
+            monitor_bounds_px: default_mon,
             expanded: false,
+            current_page: 0,
+            wheel_delta: 0,
+            anim_card_top_dips: geometry.card_dips.top,
+            anim_card_height_dips: geometry.card_dips.height(),
+            page_offset_x: 0.0,
+            page_opacity: 1.0,
             geometry,
             appearance,
             card,
@@ -281,12 +484,29 @@ impl FolderPopup {
             pressed_header: None,
             hovered_item: None,
             pressed_item: None,
+            focused_item: None,
+            hovered_dot: None,
+            pressed_dot: None,
             is_showing_dialog: false,
             closing_signaled: false,
             on_close: None,
             on_item_click: None,
             on_add_items: None,
         }
+    }
+
+    /// Sets the anchor and monitor bounds used to recompute card layout on
+    /// expand/collapse (`WindowTransition`).
+    pub fn with_stage_bounds(
+        mut self,
+        anchor_px: RectInt,
+        work_area_px: RectInt,
+        monitor_bounds_px: RectInt,
+    ) -> Self {
+        self.anchor_px = anchor_px;
+        self.work_area_px = work_area_px;
+        self.monitor_bounds_px = monitor_bounds_px;
+        self
     }
 
     pub fn with_callbacks(
@@ -312,6 +532,74 @@ impl FolderPopup {
     pub fn with_on_add_items(mut self, callback: impl FnMut() + 'static) -> Self {
         self.on_add_items = Some(Box::new(callback));
         self
+    }
+
+    /// Active grid (base or expanded +1 row).
+    pub fn active_grid(&self) -> PopupGrid {
+        if self.expanded {
+            self.base_grid.expanded()
+        } else {
+            self.base_grid
+        }
+    }
+
+    /// Total number of pages for the current grid.
+    pub fn total_pages(&self) -> i32 {
+        PopupPaging::total_pages(
+            self.folder.items.len() as i32,
+            self.active_grid().page_size(),
+        )
+    }
+
+    /// Current zero-based page index.
+    #[cfg(test)]
+    pub fn current_page(&self) -> i32 {
+        self.current_page
+    }
+
+    /// Currently keyboard-focused local item index on the active page.
+    #[cfg(test)]
+    pub fn focused_item(&self) -> Option<usize> {
+        self.focused_item
+    }
+
+    /// Current rendered card rectangle in window DIPs (animated during expand/collapse).
+    fn current_card_dips(&self) -> Rect {
+        Rect::from_xywh(
+            self.geometry.card_dips.left,
+            self.anim_card_top_dips,
+            self.geometry.card_dips.width(),
+            self.anim_card_height_dips,
+        )
+    }
+
+    /// Screen rectangle matching [`Self::current_card_dips`] so `GlassCard`
+    /// keeps the frosted backdrop aligned during expand/collapse animations.
+    fn current_card_screen_px(&self) -> RectInt {
+        let scale = self.geometry.dpi_scale;
+        let card = self.current_card_dips();
+        RectInt::new(
+            self.geometry.window_x + (f64::from(card.left) * scale).round_ties_even() as i32,
+            self.geometry.window_y + (f64::from(card.top) * scale).round_ties_even() as i32,
+            (f64::from(card.width()) * scale).round_ties_even().max(1.0) as i32,
+            (f64::from(card.height()) * scale)
+                .round_ties_even()
+                .max(1.0) as i32,
+        )
+    }
+
+    /// First global item index on the active page and number of visible items.
+    fn page_slice(&self) -> (usize, usize) {
+        let total = self.folder.items.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        let page_size = self.active_grid().page_size().max(1) as usize;
+        let page = PopupPaging::clamp_page(self.current_page, total as i32, page_size as i32).max(0)
+            as usize;
+        let start = page * page_size;
+        let count = total.saturating_sub(start).min(page_size);
+        (start, count)
     }
 
     /// True when the folder has more items than fit on one unexpanded page
@@ -343,6 +631,9 @@ impl FolderPopup {
     pub fn paint_at(&mut self, canvas: &mut Canvas<'_>, card_rect: Rect) {
         let card_screen_px = self.geometry.card_screen_px;
         let can_expand = self.can_expand();
+        let total_pages = self.total_pages().max(1) as usize;
+        let current_page = self.current_page.max(0) as usize;
+        let (page_start, page_count) = self.page_slice();
         let card = &mut self.card;
         let view = PopupContentView {
             folder: &self.folder,
@@ -358,11 +649,18 @@ impl FolderPopup {
             icons: &self.icons,
             expanded: self.expanded,
             can_expand,
+            page_start,
+            page_count,
+            current_page,
+            total_pages,
+            page_offset_x: self.page_offset_x,
+            page_opacity: self.page_opacity,
             more_opacity: self.more_opacity,
             hovered_header: self.hovered_header,
             pressed_header: self.pressed_header,
             hovered_item: self.hovered_item,
             pressed_item: self.pressed_item,
+            focused_item: self.focused_item,
         };
         let _ = card.paint(canvas, card_rect, card_screen_px, |c, rect| {
             view.paint(c, rect);
@@ -390,12 +688,25 @@ impl FolderPopup {
         on_item_click: impl FnMut(FolderItem) + 'static,
     ) -> WinResult<LayeredWindow> {
         let (work_area, monitor_bounds, dpi_scale) = monitor_for_rect(anchor_px);
-        let geometry =
-            PopupGeometry::compute(folder.items.len(), grid, anchor_px, work_area, dpi_scale);
+        let geometry = PopupGeometry::compute_for_stage(
+            folder.items.len(),
+            grid,
+            false,
+            anchor_px,
+            work_area,
+            monitor_bounds,
+            dpi_scale,
+        );
 
         let snapshot = if BackdropSnapshot::is_glass_allowed() {
             BackdropSnapshot::capture(
-                geometry.capture_area(monitor_bounds),
+                geometry.capture_area_for_stage(
+                    folder.items.len(),
+                    grid,
+                    anchor_px,
+                    work_area,
+                    monitor_bounds,
+                ),
                 dpi_scale,
                 appearance.blur_radius,
                 false,
@@ -406,6 +717,7 @@ impl FolderPopup {
 
         let title = format!("GlassFolders – {}", folder.name);
         let popup = Self::new(folder, geometry, appearance, snapshot)
+            .with_stage_bounds(anchor_px, work_area, monitor_bounds)
             .with_callbacks(on_close, on_item_click);
         let options = WindowOptions {
             title: &title,
@@ -424,10 +736,7 @@ impl FolderPopup {
     }
 
     fn visible_item_count(&self) -> usize {
-        self.folder
-            .items
-            .len()
-            .min(self.geometry.grid.page_size().max(0) as usize)
+        self.page_slice().1
     }
 
     fn signal_close(&mut self) {
@@ -475,12 +784,176 @@ impl FolderPopup {
         ctx.invalidate();
     }
 
+    fn go_to_page(&mut self, page: i32, animate: bool, ctx: &WindowContext) {
+        let target = PopupPaging::clamp_page(
+            page,
+            self.folder.items.len() as i32,
+            self.active_grid().page_size(),
+        );
+        if target == self.current_page {
+            return;
+        }
+        let direction = (target - self.current_page).signum();
+        self.current_page = target;
+        self.hovered_item = None;
+        self.pressed_item = None;
+        if let Some(focused) = self.focused_item {
+            let count = self.visible_item_count();
+            self.focused_item = if count == 0 {
+                None
+            } else {
+                Some(focused.min(count - 1))
+            };
+        }
+        if animate {
+            self.animator.page_in(
+                &self.animations,
+                PAGE_OFFSET_TRACK_KEY,
+                PAGE_OPACITY_TRACK_KEY,
+                direction,
+                Some(ctx),
+            );
+            self.page_offset_x = self.animator.value(PAGE_OFFSET_TRACK_KEY, 0.0) as f32;
+            self.page_opacity = self.animator.value(PAGE_OPACITY_TRACK_KEY, 1.0) as f32;
+        } else {
+            self.page_offset_x = 0.0;
+            self.page_opacity = 1.0;
+            self.animator
+                .set_immediate(PAGE_OFFSET_TRACK_KEY, 0.0, Some(ctx));
+            self.animator
+                .set_immediate(PAGE_OPACITY_TRACK_KEY, 1.0, Some(ctx));
+        }
+        ctx.invalidate();
+    }
+
     fn toggle_expanded(&mut self, ctx: &WindowContext) {
         if !self.can_expand() && !self.expanded {
             return;
         }
+        let first_visible = self.current_page * self.active_grid().page_size();
         self.expanded = !self.expanded;
+        let new_grid = self.active_grid();
+        self.current_page = PopupPaging::page_of_item(first_visible, new_grid.page_size());
+        self.apply_layout_change(true, ctx);
+    }
+
+    fn apply_layout_change(&mut self, animate: bool, ctx: &WindowContext) {
+        let from_top = self.anim_card_top_dips;
+        let from_height = self.anim_card_height_dips;
+
+        let new_geom = PopupGeometry::compute_for_stage(
+            self.folder.items.len(),
+            self.base_grid,
+            self.expanded,
+            self.anchor_px,
+            self.work_area_px,
+            self.monitor_bounds_px,
+            self.geometry.dpi_scale,
+        );
+        // Keep the existing stage window origin so card_dips aligns cleanly inside it.
+        let card_left = (new_geom.card_screen_px.left - self.geometry.window_x) as f32
+            / self.geometry.dpi_scale as f32;
+        let card_top = (new_geom.card_screen_px.top - self.geometry.window_y) as f32
+            / self.geometry.dpi_scale as f32;
+        let card_w = new_geom.card_screen_px.width as f32 / self.geometry.dpi_scale as f32;
+        let card_h = new_geom.card_screen_px.height as f32 / self.geometry.dpi_scale as f32;
+
+        self.geometry.grid = new_geom.grid;
+        self.geometry.visible_rows = new_geom.visible_rows;
+        self.geometry.fit_scale = new_geom.fit_scale;
+        self.geometry.design_width = new_geom.design_width;
+        self.geometry.design_height = new_geom.design_height;
+        self.geometry.card_screen_px = new_geom.card_screen_px;
+        self.geometry.card_dips = Rect::from_xywh(card_left, card_top, card_w, card_h);
+
+        let count = self.visible_item_count();
+        if let Some(focused) = self.focused_item {
+            self.focused_item = if count == 0 {
+                None
+            } else {
+                Some(focused.min(count - 1))
+            };
+        }
+
+        if animate
+            && self
+                .animations
+                .should_animate(AnimationCategory::WindowTransition)
+        {
+            let dur = self
+                .animations
+                .duration_ms(200.0, AnimationCategory::WindowTransition);
+            self.animator.start(
+                CARD_TOP_TRACK_KEY,
+                Track::new(
+                    f64::from(from_top),
+                    f64::from(card_top),
+                    dur,
+                    Ease::CubicOut,
+                ),
+                Some(ctx),
+            );
+            self.animator.start(
+                CARD_HEIGHT_TRACK_KEY,
+                Track::new(
+                    f64::from(from_height),
+                    f64::from(card_h),
+                    dur,
+                    Ease::CubicOut,
+                ),
+                Some(ctx),
+            );
+        } else {
+            self.anim_card_top_dips = card_top;
+            self.anim_card_height_dips = card_h;
+            self.animator
+                .set_immediate(CARD_TOP_TRACK_KEY, f64::from(card_top), Some(ctx));
+            self.animator
+                .set_immediate(CARD_HEIGHT_TRACK_KEY, f64::from(card_h), Some(ctx));
+        }
         ctx.invalidate();
+    }
+
+    fn hit_page_dot(&self, dx: f32, dy: f32) -> Option<usize> {
+        let total = self.total_pages();
+        if total <= 1 {
+            return None;
+        }
+        let total_u = total as usize;
+        (0..total_u)
+            .find(|&p| rect_contains(self.geometry.page_dot_design_rect(p, total_u), dx, dy))
+    }
+
+    fn try_move_item_focus(&mut self, vk: u32, ctx: &WindowContext) -> bool {
+        let Some(local_idx) = self.focused_item else {
+            return false;
+        };
+        let mv = match vk {
+            VK_LEFT => PopupMove::Left,
+            VK_RIGHT => PopupMove::Right,
+            VK_UP => PopupMove::Up,
+            VK_DOWN => PopupMove::Down,
+            VK_HOME => PopupMove::Home,
+            VK_END => PopupMove::End,
+            _ => return false,
+        };
+        let page_size = self.active_grid().page_size();
+        let page_start = self.current_page * page_size;
+        let target = PopupNavigation::move_focus(
+            page_start + local_idx as i32,
+            mv,
+            self.active_grid().columns,
+            page_size,
+            self.folder.items.len() as i32,
+            page_start,
+        );
+        let target_local = (target - page_start) as usize;
+        let count = self.visible_item_count();
+        if target_local != local_idx && target_local < count {
+            self.focused_item = Some(target_local);
+            ctx.invalidate();
+        }
+        true
     }
 
     fn show_card_menu(&mut self, ctx: &WindowContext, screen_x: i32, screen_y: i32) {
@@ -554,11 +1027,22 @@ fn rect_contains(rect: Rect, x: f32, y: f32) -> bool {
     x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
 }
 
+fn rect_union(a: RectInt, b: RectInt) -> RectInt {
+    let left = a.left.min(b.left);
+    let top = a.top.min(b.top);
+    let right = a.right().max(b.right());
+    let bottom = a.bottom().max(b.bottom());
+    RectInt::new(left, top, right - left, bottom - top)
+}
+
 impl WindowHandler for FolderPopup {
     fn paint(&mut self, canvas: &mut Canvas<'_>) {
-        let card_rect = self.geometry.card_dips;
-        let card_screen_px = self.geometry.card_screen_px;
+        let card_rect = self.current_card_dips();
+        let card_screen_px = self.current_card_screen_px();
         let can_expand = self.can_expand();
+        let total_pages = self.total_pages().max(1) as usize;
+        let current_page = self.current_page.max(0) as usize;
+        let (page_start, page_count) = self.page_slice();
         // Split borrow so `self.card.paint` can invoke our content painter.
         let card = &mut self.card;
         let view = PopupContentView {
@@ -575,11 +1059,18 @@ impl WindowHandler for FolderPopup {
             icons: &self.icons,
             expanded: self.expanded,
             can_expand,
+            page_start,
+            page_count,
+            current_page,
+            total_pages,
+            page_offset_x: self.page_offset_x,
+            page_opacity: self.page_opacity,
             more_opacity: self.more_opacity,
             hovered_header: self.hovered_header,
             pressed_header: self.pressed_header,
             hovered_item: self.hovered_item,
             pressed_item: self.pressed_item,
+            focused_item: self.focused_item,
         };
         let _ = card.paint(canvas, card_rect, card_screen_px, |c, rect| {
             view.paint(c, rect);
@@ -589,12 +1080,14 @@ impl WindowHandler for FolderPopup {
     fn hit_test(&self, x: f32, y: f32) -> bool {
         // Only the rounded card itself catches clicks; the soft shadow margin
         // around it lets clicks pass through (and deactivate the popup).
-        rect_contains(self.geometry.card_dips, x, y)
+        rect_contains(self.current_card_dips(), x, y)
     }
 
     fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
         if let Some((dx, dy)) = self.geometry.dip_to_design(x, y)
-            && (self.hit_header_button(dx, dy).is_some() || self.hit_item(dx, dy).is_some())
+            && (self.hit_header_button(dx, dy).is_some()
+                || self.hit_item(dx, dy).is_some()
+                || self.hit_page_dot(dx, dy).is_some())
         {
             return CursorKind::Hand;
         }
@@ -602,21 +1095,27 @@ impl WindowHandler for FolderPopup {
     }
 
     fn mouse_move(&mut self, ctx: &WindowContext, x: f32, y: f32) {
-        let (in_header, new_header, new_item) = match self.geometry.dip_to_design(x, y) {
+        let (in_header, new_header, new_item, new_dot) = match self.geometry.dip_to_design(x, y) {
             Some((dx, dy)) => {
                 let in_header = dy >= 0.0 && dy < PopupMetrics::HEADER_HEIGHT as f32;
                 if let Some(btn) = self.hit_header_button(dx, dy) {
-                    (in_header, Some(btn), None)
+                    (in_header, Some(btn), None, None)
+                } else if let Some(dot) = self.hit_page_dot(dx, dy) {
+                    (in_header, None, None, Some(dot))
                 } else {
-                    (in_header, None, self.hit_item(dx, dy))
+                    (in_header, None, self.hit_item(dx, dy), None)
                 }
             }
-            None => (false, None, None),
+            None => (false, None, None, None),
         };
         self.set_header_hovered(in_header, ctx);
-        if new_header != self.hovered_header || new_item != self.hovered_item {
+        if new_header != self.hovered_header
+            || new_item != self.hovered_item
+            || new_dot != self.hovered_dot
+        {
             self.hovered_header = new_header;
             self.hovered_item = new_item;
+            self.hovered_dot = new_dot;
             ctx.invalidate();
         }
     }
@@ -627,11 +1126,15 @@ impl WindowHandler for FolderPopup {
             || self.pressed_header.is_some()
             || self.hovered_item.is_some()
             || self.pressed_item.is_some()
+            || self.hovered_dot.is_some()
+            || self.pressed_dot.is_some()
         {
             self.hovered_header = None;
             self.pressed_header = None;
             self.hovered_item = None;
             self.pressed_item = None;
+            self.hovered_dot = None;
+            self.pressed_dot = None;
             ctx.invalidate();
         }
     }
@@ -643,6 +1146,9 @@ impl WindowHandler for FolderPopup {
         if let Some((dx, dy)) = self.geometry.dip_to_design(x, y) {
             if let Some(btn) = self.hit_header_button(dx, dy) {
                 self.pressed_header = Some(btn);
+                ctx.invalidate();
+            } else if let Some(dot) = self.hit_page_dot(dx, dy) {
+                self.pressed_dot = Some(dot);
                 ctx.invalidate();
             } else if let Some(idx) = self.hit_item(dx, dy) {
                 self.pressed_item = Some(idx);
@@ -666,6 +1172,7 @@ impl WindowHandler for FolderPopup {
         }
         let was_header = self.pressed_header.take();
         let was_item = self.pressed_item.take();
+        let was_dot = self.pressed_dot.take();
         ctx.invalidate();
 
         let Some((dx, dy)) = self.geometry.dip_to_design(x, y) else {
@@ -694,20 +1201,82 @@ impl WindowHandler for FolderPopup {
             }
             return;
         }
-        if let Some(idx) = was_item
-            && self.hit_item(dx, dy) == Some(idx)
-            && let Some(item) = self.folder.items.get(idx).cloned()
+        if let Some(dot) = was_dot
+            && self.hit_page_dot(dx, dy) == Some(dot)
         {
-            if let Some(cb) = self.on_item_click.as_mut() {
-                cb(item);
+            self.go_to_page(dot as i32, true, ctx);
+            return;
+        }
+        if let Some(local_idx) = was_item
+            && self.hit_item(dx, dy) == Some(local_idx)
+        {
+            let (page_start, _) = self.page_slice();
+            if let Some(item) = self.folder.items.get(page_start + local_idx).cloned() {
+                if let Some(cb) = self.on_item_click.as_mut() {
+                    cb(item);
+                }
+                self.signal_close();
             }
-            self.signal_close();
         }
     }
 
-    fn key_down(&mut self, _ctx: &WindowContext, vk: u32) {
-        if vk == VK_ESCAPE {
-            self.signal_close();
+    fn mouse_wheel(&mut self, ctx: &WindowContext, delta: i32, _x: f32, _y: f32) {
+        self.wheel_delta += delta;
+        if self.wheel_delta.abs() < WHEEL_NOTCH {
+            return;
+        }
+        let step = -self.wheel_delta.signum();
+        self.wheel_delta = 0;
+        self.go_to_page(self.current_page + step, true, ctx);
+    }
+
+    fn key_down(&mut self, ctx: &WindowContext, vk: u32) {
+        if vk == VK_TAB {
+            let count = self.visible_item_count();
+            if count > 0 {
+                let shift = ctx.modifiers().shift;
+                self.focused_item = Some(match self.focused_item {
+                    None => {
+                        if shift {
+                            count - 1
+                        } else {
+                            0
+                        }
+                    }
+                    Some(i) => {
+                        if shift {
+                            (i + count - 1) % count
+                        } else {
+                            (i + 1) % count
+                        }
+                    }
+                });
+                ctx.invalidate();
+            }
+            return;
+        }
+        if (vk == VK_RETURN || vk == VK_SPACE)
+            && let Some(local_idx) = self.focused_item
+        {
+            let (page_start, _) = self.page_slice();
+            if let Some(item) = self.folder.items.get(page_start + local_idx).cloned() {
+                if let Some(cb) = self.on_item_click.as_mut() {
+                    cb(item);
+                }
+                self.signal_close();
+            }
+            return;
+        }
+        if self.try_move_item_focus(vk, ctx) {
+            return;
+        }
+        match vk {
+            VK_ESCAPE => self.signal_close(),
+            VK_LEFT | VK_PRIOR => self.go_to_page(self.current_page - 1, true, ctx),
+            VK_RIGHT | VK_NEXT => self.go_to_page(self.current_page + 1, true, ctx),
+            VK_HOME => self.go_to_page(0, true, ctx),
+            VK_END => self.go_to_page(self.total_pages() - 1, true, ctx),
+            _ => {}
         }
     }
 
@@ -722,6 +1291,16 @@ impl WindowHandler for FolderPopup {
             self.more_opacity = self.animator.value(
                 MORE_BTN_TRACK_KEY,
                 if self.header_hovered { 1.0 } else { 0.0 },
+            ) as f32;
+            self.page_offset_x = self.animator.value(PAGE_OFFSET_TRACK_KEY, 0.0) as f32;
+            self.page_opacity = self.animator.value(PAGE_OPACITY_TRACK_KEY, 1.0) as f32;
+            self.anim_card_top_dips = self
+                .animator
+                .value(CARD_TOP_TRACK_KEY, f64::from(self.geometry.card_dips.top))
+                as f32;
+            self.anim_card_height_dips = self.animator.value(
+                CARD_HEIGHT_TRACK_KEY,
+                f64::from(self.geometry.card_dips.height()),
             ) as f32;
             ctx.invalidate();
         }
@@ -744,11 +1323,18 @@ struct PopupContentView<'a> {
     icons: &'a HashMap<String, PopupItemIcon>,
     expanded: bool,
     can_expand: bool,
+    page_start: usize,
+    page_count: usize,
+    current_page: usize,
+    total_pages: usize,
+    page_offset_x: f32,
+    page_opacity: f32,
     more_opacity: f32,
     hovered_header: Option<HeaderButton>,
     pressed_header: Option<HeaderButton>,
     hovered_item: Option<usize>,
     pressed_item: Option<usize>,
+    focused_item: Option<usize>,
 }
 
 impl PopupContentView<'_> {
@@ -760,7 +1346,27 @@ impl PopupContentView<'_> {
         canvas.with_transform(to_card, |c| {
             self.paint_header(c);
             self.paint_items(c);
+            self.paint_page_dots(c);
         });
+    }
+
+    fn paint_page_dots(&self, canvas: &mut Canvas<'_>) {
+        if self.total_pages <= 1 {
+            return;
+        }
+        let active_color = Color::WHITE;
+        let inactive_color = Color::from_rgba8(255, 255, 255, 0x4D);
+        for page in 0..self.total_pages {
+            let dot_rect = self.geometry.page_dot_design_rect(page, self.total_pages);
+            let cx = (dot_rect.left + dot_rect.right) * 0.5;
+            let cy = (dot_rect.top + dot_rect.bottom) * 0.5;
+            let color = if page == self.current_page {
+                active_color
+            } else {
+                inactive_color
+            };
+            canvas.fill_ellipse(cx, cy, 5.0, 5.0, color);
+        }
     }
 
     fn paint_header_button_plate(&self, canvas: &mut Canvas<'_>, rect: Rect, which: HeaderButton) {
@@ -846,12 +1452,7 @@ impl PopupContentView<'_> {
     }
 
     fn paint_items(&self, canvas: &mut Canvas<'_>) {
-        let count = self
-            .folder
-            .items
-            .len()
-            .min(self.geometry.grid.page_size().max(0) as usize);
-        if count == 0 {
+        if self.folder.items.is_empty() {
             let grid_top = (PopupMetrics::HEADER_HEIGHT + PopupMetrics::GRID_TOP_GAP) as f32;
             let grid_h = self.geometry.visible_rows as f32 * PopupMetrics::CELL_HEIGHT as f32;
             let title_style = TextStyle::body(22.0, Color::WHITE)
@@ -881,76 +1482,98 @@ impl PopupContentView<'_> {
             return;
         }
 
-        let icon_size = self.appearance.icon_size as f32;
-        let low_res_size = self.appearance.low_resolution_icon_size as f32;
-        let label_style = TextStyle::body(20.0, Color::WHITE)
-            .with_align(TextAlign::Center)
-            .with_wrap(true)
-            .with_line_height(Some(LABEL_LINE_HEIGHT))
-            .with_shadow_opacity(0.55);
+        let grid_clip = self.geometry.grid_host_design_rect();
+        let draw_grid = |c: &mut Canvas<'_>| {
+            let icon_size = self.appearance.icon_size as f32;
+            let low_res_size = self.appearance.low_resolution_icon_size as f32;
+            let label_style = TextStyle::body(20.0, Color::WHITE)
+                .with_align(TextAlign::Center)
+                .with_wrap(true)
+                .with_line_height(Some(LABEL_LINE_HEIGHT))
+                .with_shadow_opacity(0.55);
 
-        for idx in 0..count {
-            let item = &self.folder.items[idx];
-            let cell = self.geometry.item_cell_design_rect(idx);
-            let plate = Rect::new(
-                cell.left + 10.0,
-                cell.top,
-                cell.right - 10.0,
-                cell.bottom - 4.0,
-            );
+            for local_idx in 0..self.page_count {
+                let Some(item) = self.folder.items.get(self.page_start + local_idx) else {
+                    break;
+                };
+                let cell = self.geometry.item_cell_design_rect(local_idx);
+                let plate = Rect::new(
+                    cell.left + 10.0,
+                    cell.top,
+                    cell.right - 10.0,
+                    cell.bottom - 4.0,
+                );
 
-            if self.pressed_item == Some(idx) {
-                canvas.fill_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x1A));
-                canvas.draw_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x52), 1.0);
-            } else if self.hovered_item == Some(idx) {
-                canvas.fill_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x2E));
-                canvas.draw_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x52), 1.0);
-            }
-
-            let icon_left = cell.left + (cell.width() - icon_size) / 2.0;
-            let icon_top = cell.top + 10.0;
-            let icon_host = Rect::from_xywh(icon_left, icon_top, icon_size, icon_size);
-
-            if let Some(icon) = self.icons.get(&item.id) {
-                if icon.is_low_res {
-                    paint_icon_tile_backdrop(canvas, icon_host);
-                    let inset = (icon_size - low_res_size) / 2.0;
-                    let small = Rect::from_xywh(
-                        icon_host.left + inset,
-                        icon_host.top + inset,
-                        low_res_size,
-                        low_res_size,
-                    );
-                    canvas.draw_bgra_bitmap(
-                        &icon.pixels,
-                        icon.width,
-                        icon.height,
-                        icon.width * 4,
-                        small,
-                        None,
-                        1.0,
-                    );
-                } else {
-                    canvas.draw_bgra_bitmap(
-                        &icon.pixels,
-                        icon.width,
-                        icon.height,
-                        icon.width * 4,
-                        icon_host,
-                        None,
-                        1.0,
-                    );
+                if self.pressed_item == Some(local_idx) {
+                    c.fill_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x1A));
+                    c.draw_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x52), 1.0);
+                } else if self.hovered_item == Some(local_idx)
+                    || self.focused_item == Some(local_idx)
+                {
+                    c.fill_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x2E));
+                    c.draw_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x52), 1.0);
                 }
-            } else {
-                self.paint_generic_icon(canvas, icon_host, item.item_type);
-            }
 
-            let label_left = cell.left + (cell.width() - LABEL_WIDTH) / 2.0;
-            let label_top = icon_top + icon_size + 9.0;
-            let label_rect =
-                Rect::from_xywh(label_left, label_top, LABEL_WIDTH, LABEL_LINE_HEIGHT * 2.0);
-            canvas.draw_text(&item.display_name, label_rect, &label_style);
-        }
+                let icon_left = cell.left + (cell.width() - icon_size) / 2.0;
+                let icon_top = cell.top + 10.0;
+                let icon_host = Rect::from_xywh(icon_left, icon_top, icon_size, icon_size);
+
+                if let Some(icon) = self.icons.get(&item.id) {
+                    if icon.is_low_res {
+                        paint_icon_tile_backdrop(c, icon_host);
+                        let inset = (icon_size - low_res_size) / 2.0;
+                        let small = Rect::from_xywh(
+                            icon_host.left + inset,
+                            icon_host.top + inset,
+                            low_res_size,
+                            low_res_size,
+                        );
+                        c.draw_bgra_bitmap(
+                            &icon.pixels,
+                            icon.width,
+                            icon.height,
+                            icon.width * 4,
+                            small,
+                            None,
+                            1.0,
+                        );
+                    } else {
+                        c.draw_bgra_bitmap(
+                            &icon.pixels,
+                            icon.width,
+                            icon.height,
+                            icon.width * 4,
+                            icon_host,
+                            None,
+                            1.0,
+                        );
+                    }
+                } else {
+                    self.paint_generic_icon(c, icon_host, item.item_type);
+                }
+
+                let label_left = cell.left + (cell.width() - LABEL_WIDTH) / 2.0;
+                let label_top = icon_top + icon_size + 9.0;
+                let label_rect =
+                    Rect::from_xywh(label_left, label_top, LABEL_WIDTH, LABEL_LINE_HEIGHT * 2.0);
+                c.draw_text(&item.display_name, label_rect, &label_style);
+            }
+        };
+
+        canvas.with_clip_rect(grid_clip, |clipped| {
+            let draw_shifted = |c: &mut Canvas<'_>| {
+                if self.page_offset_x.abs() > 0.01 {
+                    c.with_transform(Transform2D::translate(self.page_offset_x, 0.0), draw_grid);
+                } else {
+                    draw_grid(c);
+                }
+            };
+            if self.page_opacity < 0.999 {
+                clipped.with_opacity_layer(self.page_opacity, grid_clip, draw_shifted);
+            } else {
+                draw_shifted(clipped);
+            }
+        });
     }
 
     fn paint_generic_icon(&self, canvas: &mut Canvas<'_>, host: Rect, kind: FolderItemType) {
@@ -1276,5 +1899,147 @@ mod tests {
                 .with_handler::<FolderPopup, _>(|p| p.is_expanded())
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn paging_dots_wheel_expand_and_keyboard_navigation_launch_work() {
+        use std::sync::Mutex;
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL;
+
+        let mut folder = work_folder();
+        folder.items.clear();
+        for i in 0..18 {
+            folder.items.push(FolderItem {
+                id: format!("item-{i}"),
+                display_name: format!("App {i}"),
+                target_path: format!("app{i}.exe"),
+                ..Default::default()
+            });
+        }
+        let work_area = RectInt::new(0, 0, 1920, 1040);
+        let mon = RectInt::new(0, 0, 1920, 1080);
+        let anchor = RectInt::new(120, 120, 146, 126);
+        let geom = PopupGeometry::compute_for_stage(
+            folder.items.len(),
+            PopupGrid::DEFAULT,
+            false,
+            anchor,
+            work_area,
+            mon,
+            1.0,
+        );
+        let launched = Arc::new(Mutex::new(Vec::<String>::new()));
+        let launched_cb = Arc::clone(&launched);
+        let anim = AnimationSettings {
+            global_enabled: false,
+            ..Default::default()
+        };
+        let popup = FolderPopup::new(folder, geom, GlassAppearance::default(), None)
+            .with_stage_bounds(anchor, work_area, mon)
+            .with_animations(anim)
+            .with_callbacks(|| {}, move |item| launched_cb.lock().unwrap().push(item.id));
+
+        let mut opts = WindowOptions::new(
+            "popup-paging-test",
+            20_000,
+            20_000,
+            geom.window_width_dips,
+            geom.window_height_dips,
+        );
+        opts.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = LayeredWindow::new(opts, popup).unwrap();
+        let hwnd = window.hwnd();
+
+        // 18 items on 4x2 (page size 8) => 3 pages.
+        assert_eq!(
+            window
+                .with_handler::<FolderPopup, _>(|p| (p.total_pages(), p.current_page()))
+                .unwrap(),
+            (3, 0)
+        );
+
+        // Right / End / Home / PageUp / PageDown change pages when no item is focused.
+        send_message(hwnd, WM_KEYDOWN, WPARAM(VK_RIGHT as usize), LPARAM(0));
+        assert_eq!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.current_page())
+                .unwrap(),
+            1
+        );
+        send_message(hwnd, WM_KEYDOWN, WPARAM(VK_END as usize), LPARAM(0));
+        assert_eq!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.current_page())
+                .unwrap(),
+            2
+        );
+        send_message(hwnd, WM_KEYDOWN, WPARAM(VK_HOME as usize), LPARAM(0));
+        assert_eq!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.current_page())
+                .unwrap(),
+            0
+        );
+
+        // Touchpad-style small wheel steps accumulate until WHEEL_NOTCH (120).
+        let wheel_down_60 = WPARAM(((-60i16) as u16 as usize) << 16);
+        send_message(hwnd, WM_MOUSEWHEEL, wheel_down_60, pack_xy(100, 100));
+        assert_eq!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.current_page())
+                .unwrap(),
+            0
+        );
+        send_message(hwnd, WM_MOUSEWHEEL, wheel_down_60, pack_xy(100, 100));
+        assert_eq!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.current_page())
+                .unwrap(),
+            1
+        );
+
+        // Expanding from page 1 (first visible item 8) keeps item 8 on screen:
+        // expanded 4x3 (page size 12) => item 8 is on page 0 (0..12), total pages 2.
+        let unexpanded_h = window
+            .with_handler::<FolderPopup, _>(|p| p.geometry().card_dips.height())
+            .unwrap();
+        let expand = geom.expand_button_design_rect();
+        let scale = window.dpi() as f32 / 96.0;
+        let ex = ((geom.card_dips.left + (expand.left + expand.right) * 0.5 * geom.fit_scale)
+            * scale)
+            .round() as i32;
+        let ey = ((geom.card_dips.top + (expand.top + expand.bottom) * 0.5 * geom.fit_scale)
+            * scale)
+            .round() as i32;
+        send_message(hwnd, WM_LBUTTONDOWN, WPARAM(0), pack_xy(ex, ey));
+        send_message(hwnd, WM_LBUTTONUP, WPARAM(0), pack_xy(ex, ey));
+        let (expanded, total_pages, cur_page, expanded_h) = window
+            .with_handler::<FolderPopup, _>(|p| {
+                (
+                    p.is_expanded(),
+                    p.total_pages(),
+                    p.current_page(),
+                    p.geometry().card_dips.height(),
+                )
+            })
+            .unwrap();
+        assert!(expanded);
+        assert_eq!(total_pages, 2);
+        assert_eq!(cur_page, 0);
+        assert!(expanded_h > unexpanded_h);
+
+        // Tab enters item focus (0), Right moves to 1, Down moves to 5 (row 1, col 1),
+        // Enter launches "item-5".
+        send_message(hwnd, WM_KEYDOWN, WPARAM(VK_TAB as usize), LPARAM(0));
+        send_message(hwnd, WM_KEYDOWN, WPARAM(VK_RIGHT as usize), LPARAM(0));
+        send_message(hwnd, WM_KEYDOWN, WPARAM(VK_DOWN as usize), LPARAM(0));
+        assert_eq!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.focused_item())
+                .unwrap(),
+            Some(5)
+        );
+        send_message(hwnd, WM_KEYDOWN, WPARAM(VK_RETURN as usize), LPARAM(0));
+        assert_eq!(*launched.lock().unwrap(), vec!["item-5".to_owned()]);
     }
 }
