@@ -641,11 +641,9 @@ fn run_ui(
                     let _ =
                         post_message(action_hwnd, WM_APP_POPUP_ITEM_ACTION, WPARAM(0), LPARAM(0));
                 },
-            ) {
-                Ok(popup_window) => {
-                    set_tile_open(&tile_surfaces, index, true);
+                |popup_window| {
                     load_popup_icons(
-                        &popup_window,
+                        popup_window,
                         &folder.items,
                         &appearance,
                         &mut icon_cache,
@@ -654,7 +652,7 @@ fn run_ui(
                     );
                     let drop_hwnd_raw = dispatch_hwnd.0 as usize;
                     let drop_queue = Arc::clone(&pending_popup_drops);
-                    let drop_reg = register_file_drop(popup_window.hwnd(), move |event| {
+                    register_file_drop(popup_window.hwnd(), move |event| {
                         let target_hwnd = HWND(drop_hwnd_raw as *mut core::ffi::c_void);
                         match event {
                             FileDropEvent::DragEnter => {
@@ -686,7 +684,11 @@ fn run_ui(
                             }
                         }
                     })
-                    .ok();
+                    .ok()
+                },
+            ) {
+                Ok((popup_window, drop_reg)) => {
+                    set_tile_open(&tile_surfaces, index, true);
                     log.log_info(&format!("Opened popup for '{}'", folder.name));
                     active_popup = Some(ActivePopup {
                         id: popup_id,

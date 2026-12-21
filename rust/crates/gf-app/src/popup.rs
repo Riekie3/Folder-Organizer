@@ -1630,7 +1630,7 @@ impl FolderPopup {
     /// Captures the backdrop on `anchor_px`'s monitor (when glass is allowed)
     /// and opens a topmost layered popup window ready for input.
     #[allow(clippy::too_many_arguments)]
-    pub fn open(
+    pub fn open<R>(
         folder: FolderDef,
         grid: PopupGrid,
         appearance: GlassAppearance,
@@ -1643,7 +1643,8 @@ impl FolderPopup {
         on_reorder: impl FnMut(usize, usize) + 'static,
         on_add_items: impl FnMut() + 'static,
         on_item_action: impl FnMut(PopupItemAction) + 'static,
-    ) -> WinResult<LayeredWindow> {
+        prepare: impl FnOnce(&LayeredWindow) -> R,
+    ) -> WinResult<(LayeredWindow, R)> {
         let (work_area, monitor_bounds, dpi_scale) = monitor_for_rect(anchor_px);
         let geometry = PopupGeometry::compute_for_stage(
             folder.items.len(),
@@ -1694,9 +1695,13 @@ impl FolderPopup {
             message_filter: None,
         };
         let window = LayeredWindow::new(options, popup)?;
+        // Anything slow (reading the saved icons, registering for file drops) runs
+        // now, while the window is still hidden. Done after it appeared, it froze
+        // the open animation after its first frame, and the popup jumped.
+        let prepared = prepare(&window);
         window.show();
         let _ = window.with_handler_ctx::<Self, _>(|p, ctx| p.play_open(ctx));
-        Ok(window)
+        Ok((window, prepared))
     }
 
     fn visible_item_count(&self) -> usize {
