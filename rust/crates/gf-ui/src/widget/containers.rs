@@ -1289,6 +1289,7 @@ pub struct ScrollView {
     id: WidgetId,
     child: Box<dyn Widget>,
     bounds: Rect,
+    max_height: Option<f32>,
     content_height: f32,
     scroll_y: f32,
     thumb_hovered: bool,
@@ -1308,6 +1309,7 @@ impl ScrollView {
             id: WidgetId::next(),
             child,
             bounds: Rect::default(),
+            max_height: None,
             content_height: 0.0,
             scroll_y: 0.0,
             thumb_hovered: false,
@@ -1315,6 +1317,11 @@ impl ScrollView {
             drag_start_y: 0.0,
             drag_start_scroll: 0.0,
         }
+    }
+
+    pub fn with_max_height(mut self, max_height: f32) -> Self {
+        self.max_height = Some(max_height.max(0.0));
+        self
     }
 
     pub fn scroll_y(&self) -> f32 {
@@ -1393,7 +1400,11 @@ impl Widget for ScrollView {
         };
         let sz = self.child.measure(child_constraints);
         self.content_height = sz.height;
-        constraints.constrain(Size::new(sz.width + Self::SCROLLBAR_WIDTH, sz.height))
+        let capped_h = match self.max_height {
+            Some(max_h) => sz.height.min(max_h),
+            None => sz.height,
+        };
+        constraints.constrain(Size::new(sz.width + Self::SCROLLBAR_WIDTH, capped_h))
     }
 
     fn arrange(&mut self, bounds: Rect) {

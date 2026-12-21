@@ -460,13 +460,37 @@ impl WidgetHost {
         theme: &ThemeColors,
         is_light: bool,
     ) {
-        let ev = Event::KeyDown {
-            vk,
-            modifiers: Modifiers::current(),
-        };
-        if self.handle_event(ev, Some(ctx), theme, is_light) {
+        let _ = self.on_key_down_handled(ctx, vk, theme, is_light);
+    }
+
+    /// Dispatches a `KeyDown` event and returns `true` when the focused widget
+    /// (or `Tab` focus cycling) handled it.
+    pub fn on_key_down_handled(
+        &mut self,
+        ctx: &WindowContext,
+        vk: u32,
+        theme: &ThemeColors,
+        is_light: bool,
+    ) -> bool {
+        let modifiers = Modifiers::current();
+        let ev = Event::KeyDown { vk, modifiers };
+        let mut handled = false;
+        let mut needs_repaint = false;
+        if let Some(target) = self.focused {
+            let mut ectx = self.event_ctx(Some(ctx), theme, is_light);
+            if let Some(resp) = self.root.dispatch_to(target, &ev, &mut ectx) {
+                handled = resp.handled;
+                needs_repaint |= self.apply_response(resp, Some(ctx), theme, is_light);
+            }
+        }
+        if !handled && vk == VK_TAB.0 as u32 {
+            needs_repaint |= self.cycle_focus(modifiers.shift, Some(ctx), theme, is_light);
+            handled = true;
+        }
+        if needs_repaint {
             ctx.invalidate();
         }
+        handled
     }
 
     pub fn on_key_up(&mut self, ctx: &WindowContext, vk: u32, theme: &ThemeColors, is_light: bool) {

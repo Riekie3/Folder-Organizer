@@ -4,6 +4,7 @@
 pub mod anim;
 pub mod appearance;
 pub mod controls;
+pub mod dialogs;
 pub mod geometry;
 pub mod glass;
 pub mod graphics;

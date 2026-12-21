@@ -201,6 +201,9 @@ pub fn reattach_all_surfaces(
     }
     let mut all_ok = true;
     for surface in surfaces {
+        if surface.hwnd().is_none() {
+            continue;
+        }
         if !host.reattach(surface) {
             all_ok = false;
             log.log_warn(
@@ -221,7 +224,10 @@ pub fn verify_all_surfaces(host: &dyn DesktopHost, surfaces: &[DesktopSurface]) 
     if !desktop.is_valid() {
         return false;
     }
-    surfaces.iter().all(|s| host.is_attached(s))
+    surfaces
+        .iter()
+        .filter(|s| s.hwnd().is_some())
+        .all(|s| host.is_attached(s))
 }
 
 #[cfg(test)]

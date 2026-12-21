@@ -216,6 +216,7 @@ pub struct Button {
     kind: ButtonKind,
     enabled: bool,
     pressed: bool,
+    min_width: f32,
     tooltip: Option<String>,
     on_click: Option<Box<dyn FnMut()>>,
     bounds: Rect,
@@ -249,10 +250,16 @@ impl Button {
             kind,
             enabled: true,
             pressed: false,
+            min_width: 52.0,
             tooltip: None,
             on_click: None,
             bounds: Rect::default(),
         }
+    }
+
+    pub fn with_min_width(mut self, min_width: f32) -> Self {
+        self.min_width = min_width.max(0.0);
+        self
     }
 
     pub fn with_enabled(mut self, enabled: bool) -> Self {
@@ -319,7 +326,7 @@ impl Widget for Button {
                 let m = measure_text(&self.label, 1000.0, 60.0, &style);
                 let pad = Edges::xy(16.0, 7.0);
                 Size::new(
-                    (m.width.ceil() + pad.horizontal() + 2.0).max(52.0),
+                    (m.width.ceil() + pad.horizontal() + 2.0).max(self.min_width),
                     (m.height.ceil() + pad.vertical() + 2.0).max(32.0),
                 )
             }

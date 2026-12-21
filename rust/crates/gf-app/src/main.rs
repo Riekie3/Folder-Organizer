@@ -47,6 +47,10 @@ use gf_core::model::{
 use gf_core::popup::PopupGrid;
 use gf_ui::anim::AnimationService;
 use gf_ui::appearance::AppearanceService;
+use gf_ui::dialogs::{
+    GlassMessageBox, GlassMessageBoxOptions, GlassMessageButtons, GlassMessageKind,
+    GlassMessageResult,
+};
 use gf_ui::glass::window::{GlassWindow, GlassWindowOptions};
 use gf_ui::menu::{GlassMenuItem, show_glass_menu};
 use gf_ui::window::LayeredWindow;
@@ -122,14 +126,14 @@ const MENU_CMD_GLYPH_BASE: u32 = 500;
 const MENU_CMD_MOVE_MONITOR_BASE: u32 = 1000;
 
 const FOLDER_GLYPHS: &[&str] = &[
-    "Folder",
     "Briefcase",
-    "Games",
-    "Music",
-    "Photo",
+    "Gamepad",
+    "Play",
+    "Gear",
     "Code",
-    "Cloud",
-    "Star",
+    "Palette",
+    "Document",
+    "Folder",
 ];
 
 type PendingDrops = Arc<Mutex<Vec<(usize, Vec<PathBuf>)>>>;
@@ -352,7 +356,7 @@ fn run_ui(
     let mut displacement = MonitorDisplacementManager::new();
     let mut wallpaper_service = WallpaperService::new(Arc::clone(&log));
     let mut host = create_desktop_host(host_kind);
-    let (mut tile_surfaces, drop_registrations, mut cell_dip) = create_desktop_tiles(
+    let (mut tile_surfaces, mut drop_registrations, mut cell_dip) = create_desktop_tiles(
         host.as_mut(),
         &folders,
         &settings,
@@ -764,7 +768,59 @@ fn run_ui(
                                 let item_icons_dir = paths.item_icons_dir();
                                 match ItemIconFiles::store(src, &item.id, &item_icons_dir) {
                                     Ok(copy) => {
-                                        if max_frame_dimension(&copy).is_ok()
+                                        let dim = max_frame_dimension(&copy);
+                                        let approved = match dim {
+                                            Ok(px)
+                                                if px
+                                                    < ItemIconFiles::MIN_RECOMMENDED_PIXELS
+                                                        as u32 =>
+                                            {
+                                                let warn_msg = format!(
+                                                    "This picture is {px} px wide, which may look blurry in the folder popup.\n\n{}",
+                                                    ItemIconFiles::RECOMMENDATION_TEXT
+                                                );
+                                                let _ = open.window.with_handler::<FolderPopup, _>(
+                                                    |p| p.set_showing_dialog(true),
+                                                );
+                                                let ans = GlassMessageBox::show(
+                                                    Some(open.window.hwnd()),
+                                                    &appearance_service,
+                                                    &GlassMessageBoxOptions::new(
+                                                        "Low-resolution icon",
+                                                        &warn_msg,
+                                                    )
+                                                    .with_buttons(GlassMessageButtons::YesNo)
+                                                    .with_kind(GlassMessageKind::Warning)
+                                                    .with_labels("Use Anyway", "Cancel"),
+                                                );
+                                                let _ = open.window.with_handler::<FolderPopup, _>(
+                                                    |p| p.set_showing_dialog(false),
+                                                );
+                                                open.window.show();
+                                                ans == GlassMessageResult::Yes
+                                            }
+                                            Ok(_) => true,
+                                            Err(_) => {
+                                                let _ = open.window.with_handler::<FolderPopup, _>(
+                                                    |p| p.set_showing_dialog(true),
+                                                );
+                                                GlassMessageBox::show(
+                                                    Some(open.window.hwnd()),
+                                                    &appearance_service,
+                                                    &GlassMessageBoxOptions::new(
+                                                        "Could not read image",
+                                                        "That file could not be decoded as an image.",
+                                                    )
+                                                    .with_kind(GlassMessageKind::Error),
+                                                );
+                                                let _ = open.window.with_handler::<FolderPopup, _>(
+                                                    |p| p.set_showing_dialog(false),
+                                                );
+                                                open.window.show();
+                                                false
+                                            }
+                                        };
+                                        if approved
                                             && folder_manager.set_item_icon(
                                                 &folder_id,
                                                 &item.id,
@@ -819,6 +875,22 @@ fn run_ui(
                                             ),
                                             None,
                                         );
+                                        let _ = open.window.with_handler::<FolderPopup, _>(|p| {
+                                            p.set_showing_dialog(true)
+                                        });
+                                        GlassMessageBox::show(
+                                            Some(open.window.hwnd()),
+                                            &appearance_service,
+                                            &GlassMessageBoxOptions::new(
+                                                "Could not change icon",
+                                                &err.to_string(),
+                                            )
+                                            .with_kind(GlassMessageKind::Error),
+                                        );
+                                        let _ = open.window.with_handler::<FolderPopup, _>(|p| {
+                                            p.set_showing_dialog(false)
+                                        });
+                                        open.window.show();
                                     }
                                 }
                             }
@@ -1028,9 +1100,9 @@ fn run_ui(
         WM_APP_TILE_CONTEXT_MENU => {
             if let Some((index, sx, sy)) =
                 pending_context_menu.lock().ok().and_then(|mut g| g.take())
-                && let Some(surface) = tile_surfaces.get(index)
+                && let Some(folder_id) = tile_surfaces.get(index).map(|s| s.id().to_owned())
             {
-                let folder_id = surface.id().to_owned();
+                let tile_hwnd = tile_surfaces.get(index).and_then(DesktopSurface::hwnd);
                 if let Some(folder) = folder_manager.get_folder(&folder_id).cloned() {
                     let current_home = displacement
                         .get_placement(&folder_id)
@@ -1132,12 +1204,55 @@ fn run_ui(
                                     LPARAM(0),
                                 );
                             }
-                            MENU_CMD_RENAME | MENU_CMD_APPEARANCE | MENU_CMD_DELETE
-                            | MENU_CMD_SETTINGS => {
+                            MENU_CMD_RENAME | MENU_CMD_APPEARANCE | MENU_CMD_SETTINGS => {
                                 log.log_debug(&format!(
                                     "Menu action {cmd} for '{}' wired in Phase 7/8 dialogs",
                                     folder.name
                                 ));
+                            }
+                            MENU_CMD_DELETE => {
+                                let msg = format!(
+                                    "Remove \"{}\" from GlassFolders?\n\nYour files and applications are not deleted.",
+                                    folder.name
+                                );
+                                let answer = GlassMessageBox::show(
+                                    tile_hwnd,
+                                    &appearance_service,
+                                    &GlassMessageBoxOptions::new("Delete folder", &msg)
+                                        .with_buttons(GlassMessageButtons::YesNo)
+                                        .with_kind(GlassMessageKind::Warning)
+                                        .with_labels("Delete", "Cancel")
+                                        .with_danger_yes(true),
+                                );
+                                if answer == GlassMessageResult::Yes {
+                                    if active_popup
+                                        .as_ref()
+                                        .is_some_and(|open| open.tile_index == index)
+                                    {
+                                        active_popup = None;
+                                    }
+                                    if let Some(old_pic) = folder.custom_icon_path.as_deref() {
+                                        ItemIconFiles::delete_copy(
+                                            Some(old_pic),
+                                            &paths.folder_icons_dir(),
+                                        );
+                                    }
+                                    let _ = folder_manager.delete_folder(&folder_id);
+                                    displacement.unregister_folder(&folder_id);
+                                    if tile_layout.remove(&folder_id) {
+                                        let _ = layout_store.save(&tile_layout);
+                                    }
+                                    if let Some(slot) = drop_registrations.get_mut(index) {
+                                        *slot = None;
+                                    }
+                                    if let Some(surface) = tile_surfaces.get_mut(index) {
+                                        surface.dispose();
+                                    }
+                                    log.log_info(&format!(
+                                        "Deleted folder '{}' (id={folder_id})",
+                                        folder.name
+                                    ));
+                                }
                             }
                             MENU_CMD_CHOOSE_PICTURE => {
                                 if let Ok(picked) = pick_open_paths(
@@ -1169,7 +1284,10 @@ fn run_ui(
                                             if let Some(old_path) = old {
                                                 ItemIconFiles::delete_copy(Some(&old_path), &dir);
                                             }
-                                            if let Some(win) = surface.window() {
+                                            if let Some(win) = tile_surfaces
+                                                .get(index)
+                                                .and_then(DesktopSurface::window)
+                                            {
                                                 let _ = win.with_handler::<FolderTile, _>(|t| {
                                                     let m = t.metrics();
                                                     t.apply(updated, m, settings.show_item_count);
@@ -1195,7 +1313,9 @@ fn run_ui(
                                             &paths.folder_icons_dir(),
                                         );
                                     }
-                                    if let Some(win) = surface.window() {
+                                    if let Some(win) =
+                                        tile_surfaces.get(index).and_then(DesktopSurface::window)
+                                    {
                                         let _ = win.with_handler::<FolderTile, _>(|t| {
                                             let m = t.metrics();
                                             t.apply(updated, m, settings.show_item_count);
@@ -1219,7 +1339,9 @@ fn run_ui(
                                             &paths.folder_icons_dir(),
                                         );
                                     }
-                                    if let Some(win) = surface.window() {
+                                    if let Some(win) =
+                                        tile_surfaces.get(index).and_then(DesktopSurface::window)
+                                    {
                                         let _ = win.with_handler::<FolderTile, _>(|t| {
                                             let m = t.metrics();
                                             t.apply(updated, m, settings.show_item_count);
@@ -1250,7 +1372,10 @@ fn run_ui(
                                         && let Some(updated) =
                                             folder_manager.get_folder(&folder_id).cloned()
                                     {
-                                        if let Some(win) = surface.window() {
+                                        if let Some(win) = tile_surfaces
+                                            .get(index)
+                                            .and_then(DesktopSurface::window)
+                                        {
                                             let _ = win.with_handler::<FolderTile, _>(|tile| {
                                                 let m = tile.metrics();
                                                 tile.apply(&updated, m, settings.show_item_count);
@@ -1310,6 +1435,7 @@ fn run_ui(
                                 };
                                 if folder_manager.set_folder_size(&folder_id, new_size)
                                     && let Some(updated) = folder_manager.get_folder(&folder_id)
+                                    && let Some(surface) = tile_surfaces.get(index)
                                     && let Some(win) = surface.window()
                                 {
                                     let scale =
@@ -1370,9 +1496,12 @@ fn run_ui(
                             other if other >= MENU_CMD_MOVE_MONITOR_BASE => {
                                 let mon_idx = (other - MENU_CMD_MOVE_MONITOR_BASE) as usize;
                                 if let Some(target_mon) = monitors_list.get(mon_idx)
-                                    && let Some(metrics) = surface.window().and_then(|w| {
-                                        w.with_handler::<FolderTile, _>(|t| t.metrics())
-                                    })
+                                    && let Some(metrics) = tile_surfaces
+                                        .get(index)
+                                        .and_then(DesktopSurface::window)
+                                        .and_then(|w| {
+                                            w.with_handler::<FolderTile, _>(|t| t.metrics())
+                                        })
                                 {
                                     let scale =
                                         monitor_service.primary_monitor().dpi_scale.max(0.5);
@@ -1389,7 +1518,8 @@ fn run_ui(
                                         &target_mon.key,
                                         metrics,
                                         scale,
-                                    ) {
+                                    ) && let Some(surface) = tile_surfaces.get(index)
+                                    {
                                         host.move_surface(surface, nx, ny);
                                         refresh_tile_backdrop(
                                             &mut wallpaper_service,
@@ -1521,7 +1651,11 @@ fn create_desktop_tiles(
     dispatch_hwnd: HWND,
     queues: TileEventQueues,
     log: &DiagnosticService,
-) -> (Vec<DesktopSurface>, Vec<FileDropRegistration>, (f64, f64)) {
+) -> (
+    Vec<DesktopSurface>,
+    Vec<Option<FileDropRegistration>>,
+    (f64, f64),
+) {
     if !host.refresh_desktop() {
         log.log_warn(
             "Desktop shell is not available; running without desktop folder tiles",
@@ -1669,6 +1803,7 @@ fn create_desktop_tiles(
 
         match host.create_surface(&folder.id, Box::new(tile), px, py, size_dips) {
             Ok(surface) => {
+                let mut drop_reg = None;
                 if let Some(hwnd) = surface.hwnd() {
                     let drop_hwnd_raw = dispatch_hwnd.0 as usize;
                     let drop_queue = Arc::clone(&queues.pending_drops);
@@ -1704,7 +1839,7 @@ fn create_desktop_tiles(
                             }
                         }
                     }) {
-                        Ok(reg) => drop_regs.push(reg),
+                        Ok(reg) => drop_reg = Some(reg),
                         Err(error) => log.log_warn(
                             &format!(
                                 "Could not register file drop for '{}': {error}",
@@ -1714,6 +1849,7 @@ fn create_desktop_tiles(
                         ),
                     }
                 }
+                drop_regs.push(drop_reg);
                 log.log_info(&format!(
                     "Created desktop folder tile '{}' (id={}, host={}, pos=({}, {}))",
                     folder.name,

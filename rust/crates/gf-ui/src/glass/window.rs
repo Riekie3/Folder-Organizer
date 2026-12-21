@@ -9,14 +9,19 @@
 //! - Follows live theme / transparency / blur changes via [`GlassWindow::apply_appearance`]
 //!   and `WM_SETTINGCHANGE`.
 
+use std::cell::Cell;
+
 use gf_core::layout::RectInt;
 use gf_core::model::GlassAppearance;
 use gf_win::desktop;
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, IsWindowEnabled, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    DispatchMessageW, GetCursorPos, GetMessageW, IsWindow, IsWindowVisible, MSG, PostQuitMessage,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, TranslateMessage,
+    WM_CLOSE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::Result;
 
@@ -25,7 +30,7 @@ use crate::glass::card::{GlassCard, SHADOW_MARGIN};
 use crate::glass::snapshot::BackdropSnapshot;
 use crate::graphics::{Canvas, OffscreenSurface, Rect, Transform2D};
 use crate::theme::ThemeColors;
-use crate::widget::{Widget, WidgetHost};
+use crate::widget::{Widget, WidgetHost, WidgetId};
 use crate::window::{
     CursorKind, LayeredWindow, MouseButton, WindowContext, WindowHandler, WindowOptions,
 };
@@ -53,6 +58,9 @@ pub struct GlassWindowOptions<'a> {
     pub tool_window: bool,
     /// Optional callback invoked when Escape is pressed or close is requested.
     pub on_close: Option<Box<dyn FnMut()>>,
+    /// Optional callback invoked when Enter is pressed and the focused widget
+    /// did not consume it (e.g. default dialog button).
+    pub on_enter: Option<Box<dyn FnMut()>>,
 }
 
 impl<'a> GlassWindowOptions<'a> {
@@ -68,6 +76,7 @@ impl<'a> GlassWindowOptions<'a> {
             custom_backdrop: None,
             tool_window: true,
             on_close: None,
+            on_enter: None,
         }
     }
 }
@@ -105,6 +114,7 @@ struct GlassWindowHandler {
     drag_start_cursor: (i32, i32),
     drag_start_window: (i32, i32),
     on_close: Option<Box<dyn FnMut()>>,
+    on_enter: Option<Box<dyn FnMut()>>,
     on_setting_change: Option<SettingChangeCallback>,
 }
 
@@ -268,6 +278,22 @@ impl WindowHandler for GlassWindowHandler {
             .on_mouse_wheel(ctx, delta, lx, ly, theme, is_light);
     }
 
+    fn raw_message(
+        &mut self,
+        _ctx: &WindowContext,
+        msg: u32,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        if msg == WM_CLOSE {
+            if let Some(cb) = self.on_close.as_mut() {
+                cb();
+            }
+            return Some(LRESULT(0));
+        }
+        None
+    }
+
     fn key_down(&mut self, ctx: &WindowContext, vk: u32) {
         if vk == VK_ESCAPE.0 as u32 {
             if let Some(cb) = self.on_close.as_mut() {
@@ -277,7 +303,13 @@ impl WindowHandler for GlassWindowHandler {
         }
         let theme = self.theme();
         let is_light = self.is_light;
-        self.host.on_key_down(ctx, vk, theme, is_light);
+        let handled = self.host.on_key_down_handled(ctx, vk, theme, is_light);
+        if !handled
+            && vk == VK_RETURN.0 as u32
+            && let Some(cb) = self.on_enter.as_mut()
+        {
+            cb();
+        }
     }
 
     fn key_up(&mut self, ctx: &WindowContext, vk: u32) {
@@ -373,6 +405,7 @@ impl GlassWindow {
             drag_start_cursor: (0, 0),
             drag_start_window: (x, y),
             on_close: options.on_close,
+            on_enter: options.on_enter,
             on_setting_change: None,
         };
 
@@ -435,6 +468,71 @@ impl GlassWindow {
             .with_handler::<GlassWindowHandler, _>(|h| f(&mut h.host));
         self.window.invalidate();
         out
+    }
+
+    /// Sets initial or programmatic keyboard focus to `target` and invalidates.
+    pub fn focus_widget(&self, target: WidgetId) {
+        let _ = self
+            .window
+            .with_handler_ctx::<GlassWindowHandler, _>(|h, ctx| {
+                let theme = h.theme();
+                let is_light = h.is_light;
+                h.host.set_focus(Some(target), Some(ctx), theme, is_light);
+            });
+        self.window.invalidate();
+    }
+
+    /// Shows the window modally over an optional visible `owner` and pumps
+    /// Win32 messages until `done.get()` becomes `true`.
+    pub fn run_modal(&self, owner: Option<HWND>, done: &Cell<bool>) {
+        struct OwnerGuard(Option<HWND>);
+        impl Drop for OwnerGuard {
+            fn drop(&mut self) {
+                if let Some(hwnd) = self.0 {
+                    // SAFETY: re-enables the owner window we disabled on entry.
+                    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                        // SAFETY: `hwnd` is still a valid window.
+                        let _ = unsafe { EnableWindow(hwnd, true) };
+                        // SAFETY: restores focus back to the owner window.
+                        let _ = unsafe { SetForegroundWindow(hwnd) };
+                    }
+                }
+            }
+        }
+
+        let disabled_owner = owner.filter(|&hwnd| {
+            hwnd != self.hwnd()
+                // SAFETY: read-only window state queries on a candidate owner HWND.
+                && unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool() }
+        });
+        if let Some(hwnd) = disabled_owner {
+            // SAFETY: disables the visible owner window for true modal focus.
+            let _ = unsafe { EnableWindow(hwnd, false) };
+        }
+        let _owner_guard = OwnerGuard(disabled_owner);
+
+        self.show();
+        // SAFETY: brings our modal dialog to the foreground.
+        let _ = unsafe { SetForegroundWindow(self.hwnd()) };
+
+        let mut msg = MSG::default();
+        while !done.get() {
+            // SAFETY: standard Win32 message loop for the current UI thread.
+            let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if status.0 <= 0 {
+                if status.0 == 0 {
+                    // SAFETY: reposts WM_QUIT so the outer app loop exits cleanly.
+                    unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                }
+                break;
+            }
+            // SAFETY: translates virtual-key messages and dispatches to WndProc.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        self.hide();
     }
 
     /// Renders a [`GlassCard`] + [`WidgetHost`] off-screen at `dpi` over a
