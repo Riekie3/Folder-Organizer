@@ -12,9 +12,10 @@
 //! Explorer drop arrive in Phase 5.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use gf_core::launch::target_exists;
 use gf_core::layout::RectInt;
 use gf_core::model::{
     AnimationCategory, AnimationSettings, FolderDef, FolderItem, FolderItemType, GlassAppearance,
@@ -523,6 +524,8 @@ pub struct FolderPopup {
     fallback_folder_path: PathData,
     fallback_globe_path: PathData,
     icons: HashMap<String, PopupItemIcon>,
+    show_missing_badge: bool,
+    missing_item_ids: HashSet<String>,
     header_hovered: bool,
     more_opacity: f32,
     animator: Animator,
@@ -600,6 +603,8 @@ impl FolderPopup {
                 .expect("valid folder glyph path"),
             fallback_globe_path: PathData::parse(GLOBE_ICON_PATH).expect("valid globe icon path"),
             icons: HashMap::new(),
+            show_missing_badge: false,
+            missing_item_ids: HashSet::new(),
             header_hovered: false,
             more_opacity: 0.0,
             animator: Animator::new(),
@@ -1361,12 +1366,33 @@ impl FolderPopup {
         self.reflow_current.clear();
     }
 
+    /// Configures whether missing targets show the amber `"!"` badge
+    /// (`AppSettings::check_missing_targets`).
+    pub fn with_show_missing_badge(mut self, show: bool) -> Self {
+        self.show_missing_badge = show;
+        self.recompute_missing_targets();
+        self
+    }
+
+    fn recompute_missing_targets(&mut self) {
+        self.missing_item_ids.clear();
+        if !self.show_missing_badge {
+            return;
+        }
+        for item in &self.folder.items {
+            if !target_exists(item) {
+                self.missing_item_ids.insert(item.id.clone());
+            }
+        }
+    }
+
     /// Replaces the popup's folder snapshot (e.g. after files are dropped from
     /// Explorer or items are added/removed), clamping page/expand state and
     /// smoothly adjusting card height (`FolderPopup.RefreshItems`).
     pub fn refresh_folder(&mut self, folder: FolderDef, ctx: &WindowContext) {
         self.folder = folder;
         self.header_icon = FolderIconView::from_folder(&self.folder);
+        self.recompute_missing_targets();
         if !self.can_expand() {
             self.expanded = false;
         }
@@ -1518,6 +1544,7 @@ impl FolderPopup {
             fallback_folder_path: &self.fallback_folder_path,
             fallback_globe_path: &self.fallback_globe_path,
             icons: &self.icons,
+            missing_item_ids: &self.missing_item_ids,
             expanded: self.expanded,
             can_expand,
             page_start,
@@ -1563,6 +1590,7 @@ impl FolderPopup {
         grid: PopupGrid,
         appearance: GlassAppearance,
         animations: AnimationSettings,
+        show_missing_badge: bool,
         anchor_px: RectInt,
         on_close: impl FnMut() + 'static,
         on_item_click: impl FnMut(FolderItem) + 'static,
@@ -1600,6 +1628,7 @@ impl FolderPopup {
         let popup = Self::new(folder, geometry, appearance, snapshot)
             .with_stage_bounds(anchor_px, work_area, monitor_bounds)
             .with_animations(animations)
+            .with_show_missing_badge(show_missing_badge)
             .with_callbacks(on_close, on_item_click)
             .with_on_reorder(on_reorder);
         let options = WindowOptions {
@@ -1894,6 +1923,21 @@ impl FolderPopup {
     }
 }
 
+fn paint_missing_badge(canvas: &mut Canvas<'_>, icon_host: Rect) {
+    // 26 x 26 amber (#F59E0B) circle with bold black "!" at bottom-right of iconHost
+    // (FolderPopup.xaml.cs CreateMissingBadge).
+    let size = 26.0f32;
+    let badge = Rect::from_xywh(icon_host.right - size, icon_host.bottom - size, size, size);
+    let cx = badge.left + size * 0.5;
+    let cy = badge.top + size * 0.5;
+    canvas.fill_ellipse(cx, cy, 13.0, 13.0, Color::from_rgb8(0xF5, 0x9E, 0x0B));
+    let style = TextStyle::body(17.0, Color::BLACK)
+        .with_semi_bold(true)
+        .with_align(TextAlign::Center)
+        .with_vertical_center(true);
+    canvas.draw_text("!", badge, &style);
+}
+
 /// Soft translucent rounded square behind low-resolution and generic icons
 /// (`FolderPopup.CreateTile`).
 fn paint_icon_tile_backdrop(canvas: &mut Canvas<'_>, rect: Rect) {
@@ -1984,6 +2028,7 @@ impl WindowHandler for FolderPopup {
             fallback_folder_path: &self.fallback_folder_path,
             fallback_globe_path: &self.fallback_globe_path,
             icons: &self.icons,
+            missing_item_ids: &self.missing_item_ids,
             expanded: self.expanded,
             can_expand,
             page_start,
@@ -2428,6 +2473,7 @@ struct PopupContentView<'a> {
     fallback_folder_path: &'a PathData,
     fallback_globe_path: &'a PathData,
     icons: &'a HashMap<String, PopupItemIcon>,
+    missing_item_ids: &'a HashSet<String>,
     expanded: bool,
     can_expand: bool,
     page_start: usize,
@@ -2777,6 +2823,9 @@ impl PopupContentView<'_> {
                 }
             } else {
                 self.paint_generic_icon(ic, icon_host, item.item_type);
+            }
+            if self.missing_item_ids.contains(&item.id) {
+                paint_missing_badge(ic, icon_host);
             }
         };
         if (press_scale - 1.0).abs() > 0.001 {
@@ -3640,5 +3689,97 @@ mod tests {
             .unwrap();
         assert_eq!(count, 6);
         assert!(h_filled > h_empty);
+    }
+
+    #[test]
+    fn missing_target_badge_renders_only_when_enabled_and_target_missing() {
+        let mut folder = work_folder();
+        folder.items = vec![
+            FolderItem {
+                id: "missing-1".to_owned(),
+                display_name: "Missing".to_owned(),
+                item_type: FolderItemType::File,
+                target_path: r"Z:\definitely\missing\file_xyz.exe".to_owned(),
+                ..Default::default()
+            },
+            FolderItem {
+                id: "ok-url".to_owned(),
+                display_name: "Website".to_owned(),
+                item_type: FolderItemType::Url,
+                target_path: "https://example.com".to_owned(),
+                ..Default::default()
+            },
+        ];
+        let work_area = RectInt::new(0, 0, 1920, 1040);
+        let mon = RectInt::new(0, 0, 1920, 1080);
+        let anchor = RectInt::new(120, 120, 146, 126);
+        let geom = PopupGeometry::compute_for_stage(
+            folder.items.len(),
+            PopupGrid::DEFAULT,
+            false,
+            anchor,
+            work_area,
+            mon,
+            1.0,
+        );
+        let appearance = GlassAppearance::default();
+        let icon_size = appearance.icon_size as f32;
+
+        // Sample the amber circle just left of the "!" glyph at item `idx`.
+        let badge_sample_px = |window: &LayeredWindow, idx: usize| -> [u8; 4] {
+            let scale = window.dpi() as f32 / 96.0;
+            let cell = geom.item_cell_design_rect(idx);
+            let icon_left = cell.left + (cell.width() - icon_size) / 2.0;
+            let icon_top = cell.top + 10.0;
+            let bx = icon_left + icon_size - 19.0;
+            let by = icon_top + icon_size - 13.0;
+            let px = ((geom.card_dips.left + bx * geom.fit_scale) * scale).round() as u32;
+            let py = ((geom.card_dips.top + by * geom.fit_scale) * scale).round() as u32;
+            window.pixel_bgra(px, py).expect("badge pixel in bounds")
+        };
+
+        let is_amber = |bgra: [u8; 4]| -> bool {
+            // #F59E0B => R=0xF5 (245), G=0x9E (158), B=0x0B (11)
+            bgra[2] > 210 && bgra[1] > 120 && bgra[1] < 190 && bgra[0] < 50
+        };
+
+        // Enabled: item 0 (missing file) gets amber badge; item 1 (URL) does not.
+        let mut opts = WindowOptions::new(
+            "popup-badge-on",
+            20_000,
+            20_000,
+            geom.window_width_dips,
+            geom.window_height_dips,
+        );
+        opts.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let popup_on =
+            FolderPopup::new(folder.clone(), geom, appearance, None).with_show_missing_badge(true);
+        let win_on = LayeredWindow::new(opts, popup_on).unwrap();
+        assert!(
+            is_amber(badge_sample_px(&win_on, 0)),
+            "missing item must show amber #F59E0B badge, got {:?}",
+            badge_sample_px(&win_on, 0)
+        );
+        assert!(
+            !is_amber(badge_sample_px(&win_on, 1)),
+            "existing URL item must not show amber badge"
+        );
+
+        // Disabled: neither item shows the amber badge.
+        let mut opts2 = WindowOptions::new(
+            "popup-badge-off",
+            20_000,
+            20_000,
+            geom.window_width_dips,
+            geom.window_height_dips,
+        );
+        opts2.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let popup_off =
+            FolderPopup::new(folder, geom, appearance, None).with_show_missing_badge(false);
+        let win_off = LayeredWindow::new(opts2, popup_off).unwrap();
+        assert!(
+            !is_amber(badge_sample_px(&win_off, 0)),
+            "disabled setting must suppress missing badge"
+        );
     }
 }

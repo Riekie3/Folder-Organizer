@@ -323,3 +323,55 @@ fn path_helpers_follow_dotnet_combine_and_file_name_rules() {
     );
     assert_eq!(combine_path(r"C:\Windows", r"\rooted.exe"), r"\rooted.exe");
 }
+
+#[test]
+fn target_exists_matches_csharp_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sub");
+    fs::create_dir_all(&dir).unwrap();
+    let file = temp.path().join("doc.txt");
+    fs::write(&file, b"ok").unwrap();
+
+    assert!(target_exists(&item(
+        FolderItemType::Url,
+        "https://example.com"
+    )));
+    assert!(target_exists(&item(
+        FolderItemType::StoreApp,
+        "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+    )));
+    assert!(target_exists(&item(
+        FolderItemType::Folder,
+        &dir.to_string_lossy()
+    )));
+    assert!(!target_exists(&item(
+        FolderItemType::Folder,
+        &temp.path().join("missing-dir").to_string_lossy()
+    )));
+    assert!(target_exists(&item(
+        FolderItemType::File,
+        &file.to_string_lossy()
+    )));
+    assert!(!target_exists(&item(
+        FolderItemType::File,
+        &temp.path().join("gone.txt").to_string_lossy()
+    )));
+
+    // Missing target but existing shortcut file still counts as existing.
+    let mut shortcut_item = item(
+        FolderItemType::Shortcut,
+        &temp.path().join("gone.exe").to_string_lossy(),
+    );
+    shortcut_item.shortcut_path = Some(file.to_string_lossy().into_owned());
+    assert!(target_exists(&shortcut_item));
+
+    // Bare system executable is resolved via Windows/System32/PATH.
+    assert!(target_exists(&item(
+        FolderItemType::Executable,
+        "notepad.exe"
+    )));
+    assert!(!target_exists(&item(
+        FolderItemType::Executable,
+        "definitely_not_a_real_tool_xyz_98765.exe"
+    )));
+}

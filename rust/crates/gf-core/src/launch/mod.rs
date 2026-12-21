@@ -220,6 +220,39 @@ pub fn open_item_location(launcher: &mut impl Launcher, item: &FolderItem) -> bo
     open_location_request(item).is_some_and(|request| launcher.launch(&request))
 }
 
+/// Checks whether a folder item's target still exists on disk, matching
+/// `ShellShortcutResolver.TargetExists` (`Native/Shell/ShellShortcutResolver.cs`).
+///
+/// URLs and Store apps always report `true`; folders require an existing
+/// directory; files/shortcuts accept either an existing target or existing
+/// shortcut file; unrooted executables also search Windows, System32, and `PATH`.
+pub fn target_exists(item: &FolderItem) -> bool {
+    match item.item_type {
+        FolderItemType::Url | FolderItemType::StoreApp => return true,
+        FolderItemType::Folder => {
+            return !item.target_path.is_empty() && Path::new(&item.target_path).is_dir();
+        }
+        _ => {}
+    }
+    if is_file(&item.target_path) {
+        return true;
+    }
+    if item
+        .shortcut_path
+        .as_deref()
+        .is_some_and(|shortcut| !shortcut.is_empty() && is_file(shortcut))
+    {
+        return true;
+    }
+    if item.item_type == FolderItemType::Executable
+        && !is_rooted(&item.target_path)
+        && find_in_path_or_system(&item.target_path).is_some()
+    {
+        return true;
+    }
+    false
+}
+
 /// `FindInPathOrSystem`: looks for the file name of `target` in the Windows
 /// directory, System32, then each `PATH` directory (also trying `.exe` when
 /// the name has no `.exe` suffix). `None` when not found.

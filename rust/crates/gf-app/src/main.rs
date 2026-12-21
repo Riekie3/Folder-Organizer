@@ -396,6 +396,7 @@ fn run_ui(
                 grid,
                 appearance,
                 settings.animation.clone(),
+                settings.check_missing_targets,
                 anchor,
                 move || {
                     let _ = post_message(close_hwnd, WM_APP_POPUP_CLOSE, WPARAM(index), LPARAM(0));
