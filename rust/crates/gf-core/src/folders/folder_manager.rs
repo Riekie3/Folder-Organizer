@@ -23,10 +23,15 @@ pub struct FolderManager {
 impl FolderManager {
     pub fn new(config_manager: Arc<ConfigurationManager>) -> Self {
         let config = config_manager.load_folders();
+        let item_icons_directory = config_manager
+            .folders_path()
+            .parent()
+            .map(|dir| dir.join("item-icons"))
+            .unwrap_or_else(|| AppPaths::resolve().item_icons_dir());
         Self {
             config_manager,
             config,
-            item_icons_directory: AppPaths::resolve().item_icons_dir(),
+            item_icons_directory,
             changed_listeners: Vec::new(),
         }
     }

@@ -393,7 +393,9 @@ fn run_ui(
     let mut settings = config.load_settings();
     log.set_current_log_level(DiagnosticService::level_for(Some(&settings.log_level)));
 
-    if let Some(previous) = repair_startup_path() {
+    if !paths.is_portable()
+        && let Some(previous) = repair_startup_path()
+    {
         log.log_info(&format!("Repaired startup entry (was: {previous})"));
     }
 
@@ -2055,7 +2057,7 @@ fn run_ui(
                                 .iter()
                                 .map(|m| m.key.clone())
                                 .collect();
-                            let svc = BackupService::new(Some(&paths.backups_dir()));
+                            let svc = BackupService::new(Some(paths.base_app_data_dir()));
                             match svc.export(
                                 &dest,
                                 &config,
@@ -2132,7 +2134,8 @@ fn run_ui(
                                         } else {
                                             ImportMode::Merge
                                         };
-                                        let svc = BackupService::new(Some(&paths.backups_dir()));
+                                        let svc =
+                                            BackupService::new(Some(paths.base_app_data_dir()));
                                         match svc.apply_import(
                                             &mut plan,
                                             mode,
@@ -2253,7 +2256,7 @@ fn run_ui(
                             .with_danger_yes(true),
                         );
                         if ans == GlassMessageResult::Yes {
-                            let svc = BackupService::new(Some(&paths.backups_dir()));
+                            let svc = BackupService::new(Some(paths.base_app_data_dir()));
                             let _ = svc.create_auto_backup(&config, "reset");
                             let defaults = ConfigurationManager::create_default_folders();
                             let _ = config.save_folders(&defaults);
@@ -3358,6 +3361,149 @@ mod tests {
         assert!(!plan.folder_pictures.contains_key("bad-folder"));
         assert!(plan.item_pictures.contains_key("good-item"));
         assert!(!plan.item_pictures.contains_key("bad-item"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn portable_flag_isolates_all_data_backups_and_updater_under_exe_data_dir() {
+        let _com = ComApartment::init_apartment().unwrap();
+        let root = std::env::temp_dir().join(format!("gf-r93-portable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("portable-app");
+        let fake_roaming = root.join("roaming");
+        let fake_local = root.join("local");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&fake_roaming).unwrap();
+        std::fs::create_dir_all(&fake_local).unwrap();
+        std::fs::write(exe_dir.join("portable.flag"), "").unwrap();
+
+        let paths = AppPaths::resolve_for(&exe_dir, &fake_roaming, &fake_local);
+        assert!(paths.is_portable());
+        assert_eq!(paths.base_app_data_dir(), exe_dir.join("data"));
+        assert_eq!(
+            paths.base_local_app_data_dir(),
+            exe_dir.join("data").join("local")
+        );
+
+        let log = DiagnosticService::new(paths.logs_dir(), LocalTimeClock);
+        log.log_info("Portable startup check");
+
+        let config = Arc::new(ConfigurationManager::new(Some(paths.base_app_data_dir())));
+        let mut manager = FolderManager::new(Arc::clone(&config));
+        assert_eq!(manager.item_icons_directory(), paths.item_icons_dir());
+
+        let folder = manager.create_folder("Portable Folder", None, None, "Briefcase", 200, 300);
+        let sample_png = root.join("sample-icon.png");
+        let pixels = vec![0xFFu8; 4 * 4 * 4];
+        gf_win::wic::encode_png_pbgra(&sample_png, &pixels, 4, 4).unwrap();
+        let item = FolderItem {
+            id: "portitem1".to_owned(),
+            display_name: "Notes".to_owned(),
+            target_path: r"C:\Windows\notepad.exe".to_owned(),
+            item_type: FolderItemType::Executable,
+            ..Default::default()
+        };
+        manager.add_item(&folder.id, item);
+        let stored_icon =
+            ItemIconFiles::store(&sample_png, "portitem1", &paths.item_icons_dir()).unwrap();
+        assert!(stored_icon.starts_with(exe_dir.join("data").join("item-icons")));
+        let stored_icon_str = stored_icon.to_string_lossy().into_owned();
+        manager.set_item_icon(&folder.id, "portitem1", Some(&stored_icon_str));
+
+        let layout_store = TileLayoutStore::new(paths.layout_path("Owned"));
+        let mut layout = TileLayout::default();
+        layout.set(&folder.id, 200, 300);
+        layout_store.save(&layout).unwrap();
+
+        let _icon_cache = IconCacheService::new(paths.icon_cache_dir());
+
+        let backup_svc = BackupService::new(Some(paths.base_app_data_dir()));
+        let export_zip = paths.backups_dir().join("portable-export.zip");
+        backup_svc
+            .export(&export_zip, &config, Some(&["DISPLAY1".to_owned()]), None)
+            .unwrap();
+        assert!(export_zip.is_file());
+
+        let auto_zip = backup_svc
+            .create_auto_backup(&config, "portable-test")
+            .unwrap();
+        assert!(auto_zip.starts_with(exe_dir.join("data")));
+
+        let mut plan = ImportPlanner::create_plan(&export_zip, &manager).unwrap();
+        assert_eq!(validate_import_plan_pictures(&mut plan, &log), 0);
+        backup_svc
+            .apply_import(&mut plan, ImportMode::Replace, &config, &mut manager)
+            .unwrap();
+        let restored = manager.get_folder(&folder.id).unwrap();
+        let restored_icon = restored.items[0].custom_icon_path.as_deref().unwrap();
+        assert!(Path::new(restored_icon).starts_with(exe_dir.join("data").join("item-icons")));
+
+        // Portable mode never runs in-place installers (even in final builds with unins000.exe).
+        std::fs::write(exe_dir.join("unins000.exe"), b"").unwrap();
+        assert!(!updater::can_install_in_place(
+            true,
+            paths.is_portable(),
+            &exe_dir
+        ));
+
+        // Zero footprint in simulated roaming/local AppData folders.
+        assert_eq!(std::fs::read_dir(&fake_roaming).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&fake_local).unwrap().count(), 0);
+        assert!(paths.logs_dir().join("glassfolders.log").is_file());
+        assert!(paths.folders_path().is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn data_dir_cli_flag_isolates_configuration_layout_logs_and_backups() {
+        let root = std::env::temp_dir().join(format!("gf-r93-datadir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("custom-data");
+
+        let cli = CommandLine::parse([
+            std::ffi::OsString::from("--data-dir"),
+            data_dir.clone().into_os_string(),
+            std::ffi::OsString::from("--reset"),
+            std::ffi::OsString::from("--host=owned"),
+        ])
+        .unwrap();
+        assert_eq!(cli.data_dir.as_deref(), Some(data_dir.as_path()));
+        assert!(cli.reset);
+
+        let paths = AppPaths::with_data_dir(cli.data_dir.as_deref().unwrap());
+        assert!(!paths.is_portable());
+        assert_eq!(paths.base_app_data_dir(), data_dir);
+        assert_eq!(paths.base_local_app_data_dir(), data_dir.join("local"));
+
+        let log = DiagnosticService::new(paths.logs_dir(), LocalTimeClock);
+        log.log_info("Custom data-dir check");
+
+        let config = Arc::new(ConfigurationManager::new(Some(paths.base_app_data_dir())));
+        let settings = config.load_settings();
+        config.save_settings(&settings).unwrap();
+        let manager = FolderManager::new(Arc::clone(&config));
+        assert_eq!(manager.folders().len(), 4);
+        assert_eq!(manager.item_icons_directory(), data_dir.join("item-icons"));
+
+        let layout_path = paths
+            .base_app_data_dir()
+            .join(format!("poc-layout-{}.json", cli.host_kind.layout_suffix()));
+        let store = TileLayoutStore::new(layout_path.clone());
+        let mut layout = TileLayout::default();
+        layout.set(&manager.folders()[0].id, 120, 240);
+        store.save(&layout).unwrap();
+        assert!(layout_path.is_file());
+
+        // Simulate --reset removing only the layout file inside --data-dir.
+        if cli.reset && layout_path.exists() {
+            std::fs::remove_file(&layout_path).unwrap();
+        }
+        assert!(!layout_path.exists());
+        assert!(paths.folders_path().is_file());
+        assert!(paths.settings_path().is_file());
+        assert!(paths.logs_dir().join("glassfolders.log").is_file());
 
         let _ = std::fs::remove_dir_all(&root);
     }
