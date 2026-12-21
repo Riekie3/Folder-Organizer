@@ -16,6 +16,7 @@
 
 mod args;
 mod desktop;
+mod folder_editor;
 mod gallery;
 mod icon_cache;
 mod monitors;
@@ -33,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use args::CommandLine;
 use desktop::{DesktopHost, DesktopHostKind, DesktopSurface, create_desktop_host};
+use folder_editor::FolderEditorDialog;
 use gf_core::config::{AppPaths, ConfigurationManager};
 use gf_core::folders::FolderManager;
 use gf_core::icons::ItemIconFiles;
@@ -1271,7 +1273,149 @@ fn run_ui(
                                     ));
                                 }
                             }
-                            MENU_CMD_APPEARANCE | MENU_CMD_SETTINGS => {
+                            MENU_CMD_APPEARANCE => {
+                                if let Some(edited) = FolderEditorDialog::show(
+                                    tile_hwnd,
+                                    &appearance_service,
+                                    Some(&folder),
+                                    folder_manager.folders().len(),
+                                ) {
+                                    let old_size = folder.size;
+                                    let old_pic = folder.custom_icon_path.clone();
+                                    let _ = folder_manager.rename_folder(&folder_id, &edited.name);
+                                    let _ = folder_manager.set_folder_appearance(
+                                        &folder_id,
+                                        &edited.color_a,
+                                        &edited.color_b,
+                                        &edited.glyph,
+                                    );
+                                    let _ =
+                                        folder_manager.set_folder_style(&folder_id, edited.style);
+                                    let _ = folder_manager.set_folder_size(&folder_id, edited.size);
+
+                                    if edited.custom_icon_path != old_pic {
+                                        let dir = paths.folder_icons_dir();
+                                        match edited.custom_icon_path.as_deref() {
+                                            Some(src_str) if !src_str.is_empty() => {
+                                                let src = Path::new(src_str);
+                                                let _ = std::fs::create_dir_all(&dir);
+                                                let ext = src
+                                                    .extension()
+                                                    .and_then(|s| s.to_str())
+                                                    .map(|s| format!(".{}", s.to_ascii_lowercase()))
+                                                    .unwrap_or_else(|| ".png".to_owned());
+                                                let stamp = std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map(|d| d.as_nanos())
+                                                    .unwrap_or(0);
+                                                let dst =
+                                                    dir.join(format!("{folder_id}-{stamp}{ext}"));
+                                                if std::fs::copy(src, &dst).is_ok()
+                                                    && folder_manager.set_custom_icon(
+                                                        &folder_id,
+                                                        Some(dst.to_string_lossy().as_ref()),
+                                                    )
+                                                    && let Some(prev) = old_pic.as_deref()
+                                                {
+                                                    ItemIconFiles::delete_copy(Some(prev), &dir);
+                                                }
+                                            }
+                                            _ => {
+                                                if folder_manager.set_custom_icon(&folder_id, None)
+                                                    && let Some(prev) = old_pic.as_deref()
+                                                {
+                                                    ItemIconFiles::delete_copy(Some(prev), &dir);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(updated) =
+                                        folder_manager.get_folder(&folder_id).cloned()
+                                    {
+                                        if let Some(surface) = tile_surfaces.get(index)
+                                            && let Some(win) = surface.window()
+                                        {
+                                            if updated.size != old_size {
+                                                let scale = monitor_service
+                                                    .primary_monitor()
+                                                    .dpi_scale
+                                                    .max(0.5);
+                                                let before = win
+                                                    .with_handler::<FolderTile, _>(|t| t.metrics())
+                                                    .unwrap_or_else(|| {
+                                                        FolderTileMetrics::for_folder_size(
+                                                            old_size, cell_dip.0, cell_dip.1,
+                                                        )
+                                                    });
+                                                let after = FolderTileMetrics::for_folder_size(
+                                                    updated.size,
+                                                    cell_dip.0,
+                                                    cell_dip.1,
+                                                );
+                                                let _ = win.with_handler::<FolderTile, _>(|t| {
+                                                    t.apply(
+                                                        &updated,
+                                                        after,
+                                                        settings.show_item_count,
+                                                    );
+                                                });
+                                                let _ = win.set_size_dips(
+                                                    after.window_width() as f32,
+                                                    after.window_height() as f32,
+                                                );
+                                                let r = surface.screen_rect();
+                                                let (old_w, old_h) = window_px(before, scale);
+                                                let (new_w, new_h) = window_px(after, scale);
+                                                let nx = r.left + (old_w - new_w) / 2;
+                                                let ny = r.top + (old_h - new_h) / 2;
+                                                host.move_surface(surface, nx, ny);
+                                                displacement.set_position(
+                                                    &folder_id,
+                                                    nx,
+                                                    ny,
+                                                    monitor_service.monitors(),
+                                                    new_w,
+                                                    new_h,
+                                                    true,
+                                                );
+                                                save_position(
+                                                    &mut tile_layout,
+                                                    &layout_store,
+                                                    &mut folder_manager,
+                                                    &folder_id,
+                                                    nx,
+                                                    ny,
+                                                );
+                                                refresh_tile_backdrop(
+                                                    &mut wallpaper_service,
+                                                    surface,
+                                                    scale,
+                                                );
+                                            } else {
+                                                let _ = win.with_handler::<FolderTile, _>(|t| {
+                                                    let m = t.metrics();
+                                                    t.apply(&updated, m, settings.show_item_count);
+                                                });
+                                                win.invalidate();
+                                            }
+                                        }
+                                        if let Some(open) = active_popup.as_ref()
+                                            && open.tile_index == index
+                                        {
+                                            let _ = open.window.with_handler_ctx::<FolderPopup, _>(
+                                                |p, ctx| p.refresh_folder(updated.clone(), ctx),
+                                            );
+                                            open.window.invalidate();
+                                        }
+                                        log.log_info(&format!(
+                                            "Updated appearance for '{}'",
+                                            updated.name
+                                        ));
+                                    }
+                                }
+                            }
+                            MENU_CMD_SETTINGS => {
                                 log.log_debug(&format!(
                                     "Menu action {cmd} for '{}' wired in Phase 7/8 dialogs",
                                     folder.name
