@@ -14,15 +14,21 @@
 use std::collections::HashMap;
 
 use gf_core::layout::RectInt;
-use gf_core::model::{FolderDef, FolderItem, FolderItemType, GlassAppearance};
+use gf_core::model::{
+    AnimationCategory, AnimationSettings, FolderDef, FolderItem, FolderItemType, GlassAppearance,
+};
 use gf_core::popup::{PopupGrid, PopupMetrics, PopupPaging, PopupPlacement};
-use gf_ui::geometry::{PathData, folder_glyphs};
+use gf_ui::anim::{ANIM_TICK_MS, ANIM_TIMER_ID, AnimationService, Animator};
+use gf_ui::geometry::{PathData, folder_glyphs, icons};
 use gf_ui::glass::card::{GlassCard, SHADOW_MARGIN};
 use gf_ui::glass::snapshot::BackdropSnapshot;
 use gf_ui::graphics::{Brush, Canvas, Color, GradientStop, Rect, Transform2D};
 use gf_ui::text::{TextAlign, TextStyle};
-use gf_ui::window::{LayeredWindow, MouseButton, WindowContext, WindowHandler, WindowOptions};
+use gf_ui::window::{
+    CursorKind, LayeredWindow, MouseButton, WindowContext, WindowHandler, WindowOptions,
+};
 use gf_win::desktop::monitor_for_rect;
+use gf_win::native_menu::{NativeMenuItem, show_popup_menu};
 use windows::Win32::UI::WindowsAndMessaging::{WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP};
 use windows::core::Result as WinResult;
 
@@ -30,6 +36,13 @@ use crate::tile::FolderIconView;
 
 /// Virtual-key code for Escape (`VK_ESCAPE`).
 const VK_ESCAPE: u32 = 0x1B;
+
+/// Animation track key for `BtnMore` header hover fade (`0.0 <-> 1.0`, `120 ms`).
+const MORE_BTN_TRACK_KEY: u64 = 10;
+
+/// Native card-menu command IDs (temporary until R7.1's glass context menu).
+const CARD_MENU_ADD_ITEMS: u32 = 1;
+const CARD_MENU_TOGGLE_EXPAND: u32 = 2;
 
 /// Extra pixels around the card captured into the backdrop snapshot so the
 /// blur pulls in real pixels at the card edges (`FolderPopup.CaptureOverscan`).
@@ -128,9 +141,34 @@ impl PopupGeometry {
         RectInt::new(left, top, (right - left).max(1), (bottom - top).max(1))
     }
 
-    /// Close button rectangle in `PopupMetrics` design space (`44 x 44` at top-right).
+    /// Close button rectangle in `PopupMetrics` design space (`44 x 44` at top-right,
+    /// `Margin="0,5,31,0"` vertically centred inside `HeaderRow`).
     pub fn close_button_design_rect(&self) -> Rect {
-        Rect::from_xywh(self.design_width - 31.0 - 44.0, 29.5, 44.0, 44.0)
+        let top = (PopupMetrics::HEADER_HEIGHT as f32 + 5.0 - 44.0) / 2.0;
+        Rect::from_xywh(self.design_width - 31.0 - 44.0, top, 44.0, 44.0)
+    }
+
+    /// Expand/collapse button rectangle in `PopupMetrics` design space (`44 x 44`,
+    /// `20`-unit right margin before Close).
+    pub fn expand_button_design_rect(&self) -> Rect {
+        let close = self.close_button_design_rect();
+        Rect::from_xywh(close.left - 20.0 - 44.0, close.top, 44.0, 44.0)
+    }
+
+    /// Vertical 1 × 30 header divider between `BtnMore` and `BtnExpand`
+    /// (`Margin="0,0,29,0"` before Expand).
+    pub fn header_divider_design_rect(&self) -> Rect {
+        let expand = self.expand_button_design_rect();
+        let top = (PopupMetrics::HEADER_HEIGHT as f32 + 5.0 - 30.0) / 2.0;
+        Rect::from_xywh(expand.left - 29.0 - 1.0, top, 1.0, 30.0)
+    }
+
+    /// "…" (`BtnMore`) menu button rectangle in `PopupMetrics` design space
+    /// (`44 x 44`, `12`-unit right margin before the vertical divider).
+    pub fn more_button_design_rect(&self) -> Rect {
+        let divider = self.header_divider_design_rect();
+        let close = self.close_button_design_rect();
+        Rect::from_xywh(divider.left - 12.0 - 44.0, close.top, 44.0, 44.0)
     }
 
     /// Cell rectangle in `PopupMetrics` design space for visible item index `index`.
@@ -165,25 +203,42 @@ impl PopupGeometry {
     }
 }
 
-/// Interactive minimal popup handler (`WindowHandler`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderButton {
+    More,
+    Expand,
+    Close,
+}
+
+/// Interactive folder popup handler (`WindowHandler`).
 pub struct FolderPopup {
     folder: FolderDef,
+    base_grid: PopupGrid,
+    expanded: bool,
     geometry: PopupGeometry,
     appearance: GlassAppearance,
     card: GlassCard,
     header_icon: FolderIconView,
     close_path: PathData,
+    expand_path: PathData,
+    collapse_path: PathData,
     fallback_doc_path: PathData,
     fallback_folder_path: PathData,
     fallback_globe_path: PathData,
     icons: HashMap<String, PopupItemIcon>,
-    hovered_close: bool,
-    pressed_close: bool,
+    header_hovered: bool,
+    more_opacity: f32,
+    animator: Animator,
+    animations: AnimationService,
+    hovered_header: Option<HeaderButton>,
+    pressed_header: Option<HeaderButton>,
     hovered_item: Option<usize>,
     pressed_item: Option<usize>,
+    is_showing_dialog: bool,
     closing_signaled: bool,
     on_close: Option<Box<dyn FnMut()>>,
     on_item_click: Option<Box<dyn FnMut(FolderItem)>>,
+    on_add_items: Option<Box<dyn FnMut()>>,
 }
 
 impl FolderPopup {
@@ -203,24 +258,34 @@ impl FolderPopup {
         let header_icon = FolderIconView::from_folder(&folder);
         Self {
             folder,
+            base_grid: geometry.grid,
+            expanded: false,
             geometry,
             appearance,
             card,
             header_icon,
             close_path: PathData::parse(CLOSE_ICON_PATH).expect("valid close icon path"),
+            expand_path: PathData::parse(icons::EXPAND).expect("valid expand icon path"),
+            collapse_path: PathData::parse(icons::COLLAPSE).expect("valid collapse icon path"),
             fallback_doc_path: PathData::parse(folder_glyphs::DOCUMENT)
                 .expect("valid document glyph path"),
             fallback_folder_path: PathData::parse(folder_glyphs::FOLDER)
                 .expect("valid folder glyph path"),
             fallback_globe_path: PathData::parse(GLOBE_ICON_PATH).expect("valid globe icon path"),
             icons: HashMap::new(),
-            hovered_close: false,
-            pressed_close: false,
+            header_hovered: false,
+            more_opacity: 0.0,
+            animator: Animator::new(),
+            animations: AnimationService::new(),
+            hovered_header: None,
+            pressed_header: None,
             hovered_item: None,
             pressed_item: None,
+            is_showing_dialog: false,
             closing_signaled: false,
             on_close: None,
             on_item_click: None,
+            on_add_items: None,
         }
     }
 
@@ -234,6 +299,39 @@ impl FolderPopup {
         self
     }
 
+    /// Configures animation settings (`AppSettings::animation`).
+    #[allow(dead_code)] // Wired in R5.2/R5.3 and tests.
+    pub fn with_animations(mut self, settings: AnimationSettings) -> Self {
+        self.animations.set_settings(settings);
+        self
+    }
+
+    /// Registers a callback invoked when the user chooses "Add items…" from
+    /// the header "…" menu or card context menu.
+    #[allow(dead_code)] // Wired in Phase 6 pickers and tests.
+    pub fn with_on_add_items(mut self, callback: impl FnMut() + 'static) -> Self {
+        self.on_add_items = Some(Box::new(callback));
+        self
+    }
+
+    /// True when the folder has more items than fit on one unexpanded page
+    /// (`FolderPopup.CanExpand`).
+    pub fn can_expand(&self) -> bool {
+        self.folder.items.len() as i32 > self.base_grid.page_size()
+    }
+
+    /// True when the popup is currently showing the expanded extra row.
+    #[cfg(test)]
+    pub fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    /// Current rendered opacity of the header "…" (`BtnMore`) button (`0.0..=1.0`).
+    #[cfg(test)]
+    pub fn more_button_opacity(&self) -> f32 {
+        self.more_opacity
+    }
+
     /// Supplies or replaces a decoded icon bitmap for one item (used by R2.8
     /// and synthetic rendering in R2.10).
     pub fn set_item_icon(&mut self, item_id: String, icon: PopupItemIcon) {
@@ -244,6 +342,7 @@ impl FolderPopup {
     /// (used by `--render-samples` to composite into an off-screen scene).
     pub fn paint_at(&mut self, canvas: &mut Canvas<'_>, card_rect: Rect) {
         let card_screen_px = self.geometry.card_screen_px;
+        let can_expand = self.can_expand();
         let card = &mut self.card;
         let view = PopupContentView {
             folder: &self.folder,
@@ -251,12 +350,17 @@ impl FolderPopup {
             appearance: &self.appearance,
             header_icon: &self.header_icon,
             close_path: &self.close_path,
+            expand_path: &self.expand_path,
+            collapse_path: &self.collapse_path,
             fallback_doc_path: &self.fallback_doc_path,
             fallback_folder_path: &self.fallback_folder_path,
             fallback_globe_path: &self.fallback_globe_path,
             icons: &self.icons,
-            hovered_close: self.hovered_close,
-            pressed_close: self.pressed_close,
+            expanded: self.expanded,
+            can_expand,
+            more_opacity: self.more_opacity,
+            hovered_header: self.hovered_header,
+            pressed_header: self.pressed_header,
             hovered_item: self.hovered_item,
             pressed_item: self.pressed_item,
         };
@@ -336,8 +440,77 @@ impl FolderPopup {
         }
     }
 
-    fn hit_close_button(&self, dx: f32, dy: f32) -> bool {
-        rect_contains(self.geometry.close_button_design_rect(), dx, dy)
+    fn hit_header_button(&self, dx: f32, dy: f32) -> Option<HeaderButton> {
+        if rect_contains(self.geometry.close_button_design_rect(), dx, dy) {
+            Some(HeaderButton::Close)
+        } else if rect_contains(self.geometry.expand_button_design_rect(), dx, dy) {
+            (self.can_expand() || self.expanded).then_some(HeaderButton::Expand)
+        } else if rect_contains(self.geometry.more_button_design_rect(), dx, dy) {
+            Some(HeaderButton::More)
+        } else {
+            None
+        }
+    }
+
+    fn set_header_hovered(&mut self, hovered: bool, ctx: &WindowContext) {
+        if self.header_hovered == hovered {
+            return;
+        }
+        self.header_hovered = hovered;
+        let target = if hovered { 1.0 } else { 0.0 };
+        if self.animations.should_animate(AnimationCategory::TileHover) {
+            self.animator.fade(
+                &self.animations,
+                MORE_BTN_TRACK_KEY,
+                (f64::from(self.more_opacity), f64::from(target)),
+                120.0,
+                AnimationCategory::TileHover,
+                Some(ctx),
+            );
+        } else {
+            self.more_opacity = target;
+            self.animator
+                .set_immediate(MORE_BTN_TRACK_KEY, f64::from(target), Some(ctx));
+        }
+        ctx.invalidate();
+    }
+
+    fn toggle_expanded(&mut self, ctx: &WindowContext) {
+        if !self.can_expand() && !self.expanded {
+            return;
+        }
+        self.expanded = !self.expanded;
+        ctx.invalidate();
+    }
+
+    fn show_card_menu(&mut self, ctx: &WindowContext, screen_x: i32, screen_y: i32) {
+        let expand_label = if self.expanded {
+            "Show fewer"
+        } else {
+            "Show more"
+        };
+        let expand_enabled = self.can_expand() || self.expanded;
+        let items = vec![
+            NativeMenuItem::action(CARD_MENU_ADD_ITEMS, "Add items…"),
+            NativeMenuItem::Action {
+                id: CARD_MENU_TOGGLE_EXPAND,
+                label: expand_label.to_owned(),
+                checked: false,
+                enabled: expand_enabled,
+            },
+        ];
+        self.is_showing_dialog = true;
+        let chosen = show_popup_menu(ctx.hwnd(), screen_x, screen_y, &items);
+        self.is_showing_dialog = false;
+        match chosen {
+            Some(CARD_MENU_ADD_ITEMS) => {
+                if let Some(cb) = self.on_add_items.as_mut() {
+                    cb();
+                }
+            }
+            Some(CARD_MENU_TOGGLE_EXPAND) => self.toggle_expanded(ctx),
+            _ => {}
+        }
     }
 
     fn hit_item(&self, dx: f32, dy: f32) -> Option<usize> {
@@ -385,36 +558,28 @@ impl WindowHandler for FolderPopup {
     fn paint(&mut self, canvas: &mut Canvas<'_>) {
         let card_rect = self.geometry.card_dips;
         let card_screen_px = self.geometry.card_screen_px;
+        let can_expand = self.can_expand();
         // Split borrow so `self.card.paint` can invoke our content painter.
         let card = &mut self.card;
-        let folder = &self.folder;
-        let geometry = self.geometry;
-        let appearance = &self.appearance;
-        let header_icon = &self.header_icon;
-        let close_path = &self.close_path;
-        let fallback_doc_path = &self.fallback_doc_path;
-        let fallback_folder_path = &self.fallback_folder_path;
-        let fallback_globe_path = &self.fallback_globe_path;
-        let icons = &self.icons;
-        let hovered_close = self.hovered_close;
-        let pressed_close = self.pressed_close;
-        let hovered_item = self.hovered_item;
-        let pressed_item = self.pressed_item;
-
         let view = PopupContentView {
-            folder,
-            geometry,
-            appearance,
-            header_icon,
-            close_path,
-            fallback_doc_path,
-            fallback_folder_path,
-            fallback_globe_path,
-            icons,
-            hovered_close,
-            pressed_close,
-            hovered_item,
-            pressed_item,
+            folder: &self.folder,
+            geometry: self.geometry,
+            appearance: &self.appearance,
+            header_icon: &self.header_icon,
+            close_path: &self.close_path,
+            expand_path: &self.expand_path,
+            collapse_path: &self.collapse_path,
+            fallback_doc_path: &self.fallback_doc_path,
+            fallback_folder_path: &self.fallback_folder_path,
+            fallback_globe_path: &self.fallback_globe_path,
+            icons: &self.icons,
+            expanded: self.expanded,
+            can_expand,
+            more_opacity: self.more_opacity,
+            hovered_header: self.hovered_header,
+            pressed_header: self.pressed_header,
+            hovered_item: self.hovered_item,
+            pressed_item: self.pressed_item,
         };
         let _ = card.paint(canvas, card_rect, card_screen_px, |c, rect| {
             view.paint(c, rect);
@@ -427,32 +592,44 @@ impl WindowHandler for FolderPopup {
         rect_contains(self.geometry.card_dips, x, y)
     }
 
+    fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
+        if let Some((dx, dy)) = self.geometry.dip_to_design(x, y)
+            && (self.hit_header_button(dx, dy).is_some() || self.hit_item(dx, dy).is_some())
+        {
+            return CursorKind::Hand;
+        }
+        CursorKind::Arrow
+    }
+
     fn mouse_move(&mut self, ctx: &WindowContext, x: f32, y: f32) {
-        let (new_close, new_item) = match self.geometry.dip_to_design(x, y) {
+        let (in_header, new_header, new_item) = match self.geometry.dip_to_design(x, y) {
             Some((dx, dy)) => {
-                if self.hit_close_button(dx, dy) {
-                    (true, None)
+                let in_header = dy >= 0.0 && dy < PopupMetrics::HEADER_HEIGHT as f32;
+                if let Some(btn) = self.hit_header_button(dx, dy) {
+                    (in_header, Some(btn), None)
                 } else {
-                    (false, self.hit_item(dx, dy))
+                    (in_header, None, self.hit_item(dx, dy))
                 }
             }
-            None => (false, None),
+            None => (false, None, None),
         };
-        if new_close != self.hovered_close || new_item != self.hovered_item {
-            self.hovered_close = new_close;
+        self.set_header_hovered(in_header, ctx);
+        if new_header != self.hovered_header || new_item != self.hovered_item {
+            self.hovered_header = new_header;
             self.hovered_item = new_item;
             ctx.invalidate();
         }
     }
 
     fn mouse_leave(&mut self, ctx: &WindowContext) {
-        if self.hovered_close
-            || self.pressed_close
+        self.set_header_hovered(false, ctx);
+        if self.hovered_header.is_some()
+            || self.pressed_header.is_some()
             || self.hovered_item.is_some()
             || self.pressed_item.is_some()
         {
-            self.hovered_close = false;
-            self.pressed_close = false;
+            self.hovered_header = None;
+            self.pressed_header = None;
             self.hovered_item = None;
             self.pressed_item = None;
             ctx.invalidate();
@@ -464,8 +641,8 @@ impl WindowHandler for FolderPopup {
             return;
         }
         if let Some((dx, dy)) = self.geometry.dip_to_design(x, y) {
-            if self.hit_close_button(dx, dy) {
-                self.pressed_close = true;
+            if let Some(btn) = self.hit_header_button(dx, dy) {
+                self.pressed_header = Some(btn);
                 ctx.invalidate();
             } else if let Some(idx) = self.hit_item(dx, dy) {
                 self.pressed_item = Some(idx);
@@ -475,20 +652,46 @@ impl WindowHandler for FolderPopup {
     }
 
     fn mouse_up(&mut self, ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
+        if button == MouseButton::Right {
+            if let Some((dx, dy)) = self.geometry.dip_to_design(x, y)
+                && self.hit_item(dx, dy).is_none()
+            {
+                let (sx, sy) = ctx.cursor_pos_screen();
+                self.show_card_menu(ctx, sx, sy);
+            }
+            return;
+        }
         if button != MouseButton::Left {
             return;
         }
-        let was_close = self.pressed_close;
-        let was_item = self.pressed_item;
-        self.pressed_close = false;
-        self.pressed_item = None;
+        let was_header = self.pressed_header.take();
+        let was_item = self.pressed_item.take();
         ctx.invalidate();
 
         let Some((dx, dy)) = self.geometry.dip_to_design(x, y) else {
             return;
         };
-        if was_close && self.hit_close_button(dx, dy) {
-            self.signal_close();
+        if let Some(btn) = was_header
+            && self.hit_header_button(dx, dy) == Some(btn)
+        {
+            match btn {
+                HeaderButton::Close => self.signal_close(),
+                HeaderButton::Expand => self.toggle_expanded(ctx),
+                HeaderButton::More => {
+                    let more = self.geometry.more_button_design_rect();
+                    let scale = ctx.dpi().max(96) as f32 / 96.0;
+                    let (wl, wt, _, _) = ctx.window_rect_screen();
+                    let sx = wl
+                        + ((self.geometry.card_dips.left + more.left * self.geometry.fit_scale)
+                            * scale)
+                            .round() as i32;
+                    let sy = wt
+                        + ((self.geometry.card_dips.top + more.bottom * self.geometry.fit_scale)
+                            * scale)
+                            .round() as i32;
+                    self.show_card_menu(ctx, sx, sy);
+                }
+            }
             return;
         }
         if let Some(idx) = was_item
@@ -509,7 +712,19 @@ impl WindowHandler for FolderPopup {
     }
 
     fn deactivated(&mut self, _ctx: &WindowContext) {
-        self.signal_close();
+        if !self.is_showing_dialog {
+            self.signal_close();
+        }
+    }
+
+    fn timer(&mut self, ctx: &WindowContext, id: usize) {
+        if id == ANIM_TIMER_ID && self.animator.tick(f64::from(ANIM_TICK_MS), Some(ctx)) {
+            self.more_opacity = self.animator.value(
+                MORE_BTN_TRACK_KEY,
+                if self.header_hovered { 1.0 } else { 0.0 },
+            ) as f32;
+            ctx.invalidate();
+        }
     }
 }
 
@@ -521,12 +736,17 @@ struct PopupContentView<'a> {
     appearance: &'a GlassAppearance,
     header_icon: &'a FolderIconView,
     close_path: &'a PathData,
+    expand_path: &'a PathData,
+    collapse_path: &'a PathData,
     fallback_doc_path: &'a PathData,
     fallback_folder_path: &'a PathData,
     fallback_globe_path: &'a PathData,
     icons: &'a HashMap<String, PopupItemIcon>,
-    hovered_close: bool,
-    pressed_close: bool,
+    expanded: bool,
+    can_expand: bool,
+    more_opacity: f32,
+    hovered_header: Option<HeaderButton>,
+    pressed_header: Option<HeaderButton>,
     hovered_item: Option<usize>,
     pressed_item: Option<usize>,
 }
@@ -543,6 +763,14 @@ impl PopupContentView<'_> {
         });
     }
 
+    fn paint_header_button_plate(&self, canvas: &mut Canvas<'_>, rect: Rect, which: HeaderButton) {
+        if self.pressed_header == Some(which) {
+            canvas.fill_rounded_rect(rect, 12.0, Color::from_rgba8(255, 255, 255, 0x1A));
+        } else if self.hovered_header == Some(which) {
+            canvas.fill_rounded_rect(rect, 12.0, Color::from_rgba8(255, 255, 255, 0x2E));
+        }
+    }
+
     fn paint_header(&self, canvas: &mut Canvas<'_>) {
         let header_h = PopupMetrics::HEADER_HEIGHT as f32;
         let card_w = self.geometry.design_width;
@@ -550,12 +778,50 @@ impl PopupContentView<'_> {
         let icon_rect = Rect::from_xywh(37.0, (header_h - 58.0 + 5.0) / 2.0, 68.0, 58.0);
         self.header_icon.paint(canvas, icon_rect);
 
+        let more_rect = self.geometry.more_button_design_rect();
+        let divider_rect = self.geometry.header_divider_design_rect();
+        let expand_rect = self.geometry.expand_button_design_rect();
         let close_rect = self.geometry.close_button_design_rect();
-        if self.pressed_close {
-            canvas.fill_rounded_rect(close_rect, 12.0, Color::from_rgba8(255, 255, 255, 0x1A));
-        } else if self.hovered_close {
-            canvas.fill_rounded_rect(close_rect, 12.0, Color::from_rgba8(255, 255, 255, 0x2E));
+
+        // BtnMore ("…"): appears while the pointer is on the header (FolderPopup.xaml:108).
+        if self.more_opacity > 0.001 {
+            canvas.with_opacity_layer(self.more_opacity, more_rect, |c| {
+                self.paint_header_button_plate(c, more_rect, HeaderButton::More);
+                let cy = (more_rect.top + more_rect.bottom) * 0.5;
+                let cx = (more_rect.left + more_rect.right) * 0.5;
+                for dx in [-9.5f32, 0.0, 9.5] {
+                    c.fill_ellipse(cx + dx, cy, 2.25, 2.25, Color::WHITE);
+                }
+            });
         }
+
+        // Vertical divider (#66FFFFFF, 1 x 30).
+        canvas.fill_rect(divider_rect, Color::from_rgba8(255, 255, 255, 0x66));
+
+        // BtnExpand (IconExpand / IconCollapse, 30 x 30, opacity 0.35 when disabled).
+        let expand_enabled = self.can_expand || self.expanded;
+        let expand_alpha = if expand_enabled { 1.0 } else { 0.35 };
+        if expand_enabled {
+            self.paint_header_button_plate(canvas, expand_rect, HeaderButton::Expand);
+        }
+        let ex_left = expand_rect.left + (expand_rect.width() - 30.0) / 2.0;
+        let ex_top = expand_rect.top + (expand_rect.height() - 30.0) / 2.0;
+        let expand_glyph = if self.expanded {
+            self.collapse_path
+        } else {
+            self.expand_path
+        };
+        canvas.with_transform(Transform2D::translate(ex_left, ex_top), |c| {
+            c.stroke_path(
+                expand_glyph,
+                &Brush::Solid(Color::WHITE.with_alpha(expand_alpha)),
+                2.0,
+                true,
+            );
+        });
+
+        // BtnClose (26 x 26 "✕").
+        self.paint_header_button_plate(canvas, close_rect, HeaderButton::Close);
         let x_left = close_rect.left + (close_rect.width() - 26.0) / 2.0;
         let x_top = close_rect.top + (close_rect.height() - 26.0) / 2.0;
         canvas.with_transform(Transform2D::translate(x_left, x_top), |c| {
@@ -563,7 +829,7 @@ impl PopupContentView<'_> {
         });
 
         let title_left = 37.0 + 68.0 + 27.0;
-        let title_right = close_rect.left - 16.0;
+        let title_right = more_rect.left - 16.0;
         let title_style = TextStyle::display(33.5, Color::WHITE)
             .with_vertical_center(true)
             .with_shadow_opacity(0.6);
@@ -933,5 +1199,82 @@ mod tests {
         let recorded = fake.lock().unwrap();
         assert_eq!(recorded.requests().len(), 1);
         assert_eq!(recorded.requests()[0].file_name, "explorer.exe");
+    }
+
+    #[test]
+    fn header_controls_layout_more_hover_fade_and_expand_button_state() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+
+        let mut folder = work_folder();
+        // 10 items exceeds the default 4x2 (8) page size so Expand is enabled.
+        while folder.items.len() < 10 {
+            folder.items.push(FolderItem {
+                display_name: format!("Item {}", folder.items.len() + 1),
+                ..Default::default()
+            });
+        }
+        let work_area = RectInt::new(0, 0, 1920, 1040);
+        let anchor = RectInt::new(120, 120, 146, 126);
+        let geom = PopupGeometry::compute(
+            folder.items.len(),
+            PopupGrid::DEFAULT,
+            anchor,
+            work_area,
+            1.0,
+        );
+
+        let more = geom.more_button_design_rect();
+        let divider = geom.header_divider_design_rect();
+        let expand = geom.expand_button_design_rect();
+        let close = geom.close_button_design_rect();
+        assert!(more.right < divider.left);
+        assert!(divider.right < expand.left);
+        assert!(expand.right < close.left);
+        assert!((geom.design_width - close.right - 31.0).abs() < 0.01);
+
+        let anim = AnimationSettings {
+            global_enabled: false,
+            ..Default::default()
+        }; // snap opacity immediately for deterministic check
+        let popup =
+            FolderPopup::new(folder, geom, GlassAppearance::default(), None).with_animations(anim);
+        assert!(popup.can_expand());
+        assert!(!popup.is_expanded());
+        assert_eq!(popup.more_button_opacity(), 0.0);
+
+        let mut opts = WindowOptions::new(
+            "popup-header-test",
+            20_000,
+            20_000,
+            geom.window_width_dips,
+            geom.window_height_dips,
+        );
+        opts.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = LayeredWindow::new(opts, popup).unwrap();
+        let scale = window.dpi() as f32 / 96.0;
+
+        // Moving into the header fades BtnMore to 1.0.
+        let hx = ((geom.card_dips.left + 200.0 * geom.fit_scale) * scale).round() as i32;
+        let hy = ((geom.card_dips.top + 40.0 * geom.fit_scale) * scale).round() as i32;
+        send_message(window.hwnd(), WM_MOUSEMOVE, WPARAM(0), pack_xy(hx, hy));
+        let more_op = window
+            .with_handler::<FolderPopup, _>(|p| p.more_button_opacity())
+            .unwrap();
+        assert!((more_op - 1.0).abs() < 0.001);
+
+        // Clicking Expand toggles expanded state.
+        let ex = ((geom.card_dips.left + (expand.left + expand.right) * 0.5 * geom.fit_scale)
+            * scale)
+            .round() as i32;
+        let ey = ((geom.card_dips.top + (expand.top + expand.bottom) * 0.5 * geom.fit_scale)
+            * scale)
+            .round() as i32;
+        send_message(window.hwnd(), WM_LBUTTONDOWN, WPARAM(0), pack_xy(ex, ey));
+        send_message(window.hwnd(), WM_LBUTTONUP, WPARAM(0), pack_xy(ex, ey));
+        assert!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.is_expanded())
+                .unwrap()
+        );
     }
 }
