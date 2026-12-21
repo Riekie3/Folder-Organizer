@@ -47,7 +47,10 @@ function Test-Mutex {
 }
 
 function Get-App { @(Get-Process GlassFolders -ErrorAction SilentlyContinue) }
-function Get-Entries { @(Get-ItemProperty $uninstall | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'GlassFolders*' }) }
+function Get-Entries {
+    @(Get-ItemProperty $uninstall, 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'GlassFolders*' })
+}
 
 $newVersion = [regex]::Match((Split-Path $NewInstaller -Leaf), 'v(\d+\.\d+\.\d+)').Groups[1].Value
 $updateOptions = '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/relaunch=1'
@@ -70,6 +73,7 @@ Check 'it runs from the same place' ((Get-App)[0].Path -eq $exe)
 Check "the exe is version $newVersion" ((Get-Item $exe).VersionInfo.ProductVersion -eq $newVersion)
 Check 'no files of the old version are left' (-not (Get-ChildItem $app | Where-Object { $_.Name -notmatch '^(GlassFolders\.exe|unins\d+\.(exe|dat|msg))$' }))
 Check 'the exe needs no Visual C++ runtime' (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe)).Contains('VCRUNTIME140'))
+Get-Entries | ForEach-Object { Write-Host "entry: $($_.PSPath) | $($_.DisplayName) | $($_.DisplayVersion)" }
 Check 'it is listed once in Installed apps, with the new version' ((Get-Entries).Count -eq 1 -and (Get-Entries)[0].DisplayVersion -eq $newVersion)
 Check 'it still starts with Windows' ((Get-ItemProperty $run).GlassFolders -eq "`"$exe`" --tray")
 Check 'it shows the folder made in the old version' (Wait-Until { (Test-Path $log) -and (Select-String -Path $log -SimpleMatch "Created desktop folder tile 'Kept Folder'" -Quiet) })
