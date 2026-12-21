@@ -16,5 +16,6 @@ pub mod native_menu;
 pub mod shell;
 pub mod shell_watcher;
 pub mod single_instance;
+pub mod startup;
 pub mod tray;
 pub mod wic;

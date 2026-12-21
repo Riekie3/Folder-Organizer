@@ -79,7 +79,6 @@ impl SettingsPage {
         Self::About,
     ];
 
-    #[allow(dead_code)] // Used by tray menu / CLI page navigation (R8.2).
     pub fn from_name(name: &str) -> Self {
         match name.to_ascii_lowercase().as_str() {
             "appearance" => Self::Appearance,

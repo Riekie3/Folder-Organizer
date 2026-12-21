@@ -79,6 +79,7 @@ use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
 use gf_win::single_instance::{
     CMD_SHOW_SETTINGS, SingleInstanceGuard, SingleInstanceNames, send_command,
 };
+use gf_win::startup::{is_startup_enabled, repair_startup_path, set_startup, wait_for_shell_ready};
 use gf_win::tray::{
     TrayIcon, WM_TRAY_CALLBACK, cursor_screen_pos, set_foreground as set_tray_foreground,
 };
@@ -224,7 +225,13 @@ fn run() -> u8 {
         std::process::id()
     ));
 
-    match run_ui(&paths, command_line.host_kind, Arc::clone(&log)) {
+    match run_ui(
+        &paths,
+        command_line.host_kind,
+        command_line.tray,
+        command_line.reset,
+        Arc::clone(&log),
+    ) {
         Ok(code) => code,
         Err(message) => {
             log.log_error(&message, None);
@@ -315,6 +322,8 @@ fn run_gallery() -> Result<u8, String> {
 fn run_ui(
     paths: &AppPaths,
     host_kind: DesktopHostKind,
+    tray_mode: bool,
+    reset_layout: bool,
     log: Arc<DiagnosticService>,
 ) -> Result<u8, String> {
     let apartment = OleApartment::init()
@@ -374,6 +383,22 @@ fn run_ui(
     let mut folder_manager = FolderManager::new(Arc::clone(&config));
     folder_manager.set_item_icons_directory(paths.item_icons_dir());
     let mut settings = config.load_settings();
+    log.set_current_log_level(DiagnosticService::level_for(Some(&settings.log_level)));
+
+    if let Some(previous) = repair_startup_path() {
+        log.log_info(&format!("Repaired startup entry (was: {previous})"));
+    }
+
+    if tray_mode {
+        log.log_info("GlassFolders started in --tray mode. Waiting for Windows shell...");
+        let delay = settings.startup_delay_seconds.max(0) as u32;
+        if !wait_for_shell_ready(Duration::from_secs(30), delay) {
+            log.log_warn(
+                "Timed out waiting for Windows shell window to be ready.",
+                None,
+            );
+        }
+    }
     let folders = select_visible_folders(&folder_manager);
     let mut grid = PopupGrid::from_settings(&settings);
     let mut appearance = GlassAppearance::from_settings(&settings);
@@ -394,6 +419,13 @@ fn run_ui(
     let layout_path = paths
         .base_app_data_dir()
         .join(format!("poc-layout-{}.json", host_kind.layout_suffix()));
+    if reset_layout && layout_path.exists() {
+        let _ = std::fs::remove_file(&layout_path);
+        log.log_info(&format!(
+            "Reset layout requested (--reset); deleted {}",
+            layout_path.display()
+        ));
+    }
     let layout_store = TileLayoutStore::new(layout_path);
     let mut tile_layout = layout_store.load();
 
@@ -1834,7 +1866,7 @@ fn run_ui(
                 win.bring_to_front();
             } else {
                 let mut model = SettingsModel::new(settings.clone(), env!("CARGO_PKG_VERSION"));
-                model.start_with_windows = settings.start_with_windows;
+                model.start_with_windows = is_startup_enabled();
                 model.monitors = monitor_service.monitors().to_vec();
                 model.folders = folder_manager.folders().to_vec();
                 model.recovery_state = recovery.state();
@@ -1902,6 +1934,7 @@ fn run_ui(
                         }
                     }
                     SettingsEvent::ToggleStartup(enable) => {
+                        let _ = set_startup(enable);
                         settings.start_with_windows = enable;
                         let _ = config.save_settings(&settings);
                         log.log_info(&format!("Start with Windows set to {enable}"));
@@ -2474,6 +2507,9 @@ fn run_ui(
             for cmd in cmds {
                 if cmd.eq_ignore_ascii_case(CMD_SHOW_SETTINGS) {
                     pending_settings_page = Some(SettingsPage::General);
+                    let _ = post_message(dispatch_hwnd, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                } else if let Some(page_name) = cmd.strip_prefix("PAGE:") {
+                    pending_settings_page = Some(SettingsPage::from_name(page_name));
                     let _ = post_message(dispatch_hwnd, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
                 }
             }
