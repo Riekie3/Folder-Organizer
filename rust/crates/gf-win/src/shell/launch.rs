@@ -4,11 +4,17 @@
 //! logic lives in `gf_core::launch`).
 
 use std::mem::size_of;
+use std::path::Path;
+use std::ptr;
 
-use gf_core::launch::{LaunchRequest, Launcher, launch_item, open_item_location};
+use gf_core::launch::{
+    LaunchRequest, Launcher, launch_item, open_item_location, resolve_location_candidate,
+};
 use gf_core::model::FolderItem;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_UNICODE, SHELLEXECUTEINFOW, ShellExecuteExW,
+    ILFree, SEE_MASK_FLAG_NO_UI, SEE_MASK_UNICODE, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
+    SHParseDisplayName, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
@@ -25,8 +31,26 @@ impl ShellLauncher {
         launch_item(&mut Self, item)
     }
 
-    /// Opens `item`'s folder or selects its file in Explorer.
+    /// Opens `item`'s folder or selects its file in Explorer using
+    /// `SHOpenFolderAndSelectItems` (reusing an existing Explorer window when
+    /// open and falling back to `explorer.exe /select` if Shell COM fails).
     pub fn open_location(item: &FolderItem) -> bool {
+        let Some(candidate) = resolve_location_candidate(item) else {
+            return false;
+        };
+        let path = Path::new(&candidate);
+        if path.is_dir() {
+            return open_item_location(&mut Self, item);
+        }
+        if path.is_file()
+            && let Some(pidl) = parse_display_name_pidl(&candidate)
+        {
+            // SAFETY: with `apidl = None` (cidl = 0), `SHOpenFolderAndSelectItems`
+            // opens the parent folder and selects the single item identified by `pidl`.
+            if unsafe { SHOpenFolderAndSelectItems(pidl.as_ptr(), None, 0) }.is_ok() {
+                return true;
+            }
+        }
         open_item_location(&mut Self, item)
     }
 }
@@ -64,6 +88,39 @@ fn wide_null(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+struct PidlGuard(*mut ITEMIDLIST);
+
+impl PidlGuard {
+    fn as_ptr(&self) -> *const ITEMIDLIST {
+        self.0 as *const ITEMIDLIST
+    }
+}
+
+impl Drop for PidlGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `SHParseDisplayName`.
+            unsafe { ILFree(Some(self.0 as *const ITEMIDLIST)) };
+        }
+    }
+}
+
+fn parse_display_name_pidl(path: &str) -> Option<PidlGuard> {
+    if path.is_empty() {
+        return None;
+    }
+    let wide = wide_null(path);
+    let mut pidl: *mut ITEMIDLIST = ptr::null_mut();
+    // SAFETY: `wide` is null-terminated; `pidl` receives a newly allocated ITEMIDLIST
+    // owned and freed by `PidlGuard`.
+    unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }.ok()?;
+    if pidl.is_null() {
+        None
+    } else {
+        Some(PidlGuard(pidl))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +141,27 @@ mod tests {
             arguments: None,
             working_directory: None,
         }));
+    }
+
+    #[test]
+    fn open_location_parses_existing_file_pidl_and_rejects_missing_items() {
+        use crate::com::ComApartment;
+        use gf_core::model::FolderItemType;
+
+        let _com = ComApartment::init_apartment().expect("init STA");
+        let missing = FolderItem {
+            item_type: FolderItemType::File,
+            target_path: r"Z:\gf-nonexistent-dir\missing-9999.txt".to_owned(),
+            ..Default::default()
+        };
+        assert!(!ShellLauncher::open_location(&missing));
+
+        let temp = std::env::temp_dir().join(format!("gf-pidl-test-{}.txt", std::process::id()));
+        std::fs::write(&temp, b"ok").unwrap();
+        let pidl = parse_display_name_pidl(&temp.to_string_lossy())
+            .expect("SHParseDisplayName resolves real file to PIDL");
+        assert!(!pidl.as_ptr().is_null());
+        drop(pidl);
+        let _ = std::fs::remove_file(&temp);
     }
 }
