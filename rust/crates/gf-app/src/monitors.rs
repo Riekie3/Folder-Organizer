@@ -172,7 +172,7 @@ pub fn apply_monitors_changed(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::sync::Mutex;
@@ -192,12 +192,12 @@ mod tests {
         }
     }
 
-    struct StubHost {
-        moves: RefCell<Vec<(String, i32, i32)>>,
+    pub(crate) struct StubHost {
+        pub(crate) moves: RefCell<Vec<(String, i32, i32)>>,
     }
 
     impl StubHost {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 moves: RefCell::new(Vec::new()),
             }

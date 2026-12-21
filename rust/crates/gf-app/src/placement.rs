@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use gf_core::folders::FolderManager;
 use gf_core::layout::{
-    DesktopGrid, FolderTileMetrics, MonitorDescriptor, MonitorDisplacementManager, RectInt,
-    TileLayout, TileLayoutStore,
+    DesktopGrid, FolderTileMetrics, MonitorDescriptor, MonitorDisplacementManager, PositionMath,
+    RectInt, TileLayout, TileLayoutStore,
 };
 use gf_core::log::DiagnosticService;
 use gf_core::model::{AnimationCategory, FolderDef, FolderSize};
@@ -25,6 +25,13 @@ pub const V1_TILE_HEIGHT_DIP: f64 = 112.0;
 
 /// Win32 timer ID on the hidden message window driving the smooth drop settle.
 pub const TILE_SETTLE_TIMER_ID: usize = 0x4746_0204;
+
+/// Win32 timer ID for fitting the folders to the icon grid after a scale change.
+pub const RESCALE_TIMER_ID: usize = 0x4746_0205;
+
+/// Explorer lays its icons out again a moment after a scale change
+/// (`PocController._rescaleTimer`).
+pub const RESCALE_SETTLE_MS: u32 = 1800;
 
 /// How long a dropped folder takes to glide into its snapped cell (`200 ms`).
 const TILE_SETTLE_BASE_MS: f64 = 200.0;
@@ -179,6 +186,43 @@ pub fn snap_dropped_position(
     }
     let block = grid.nearest_free_block(cx, cy, columns, rows, obstacles);
     position_for(block, metrics, scale)
+}
+
+/// Where a folder goes when `primary`'s scale changes: its centre keeps its
+/// place on screen, scaled with everything else (`PocController.RescaleTiles`).
+/// `None` when the folder is not on `primary`.
+///
+/// Unlike C#, the folder's box stays inside the work area. A folder near the
+/// right or bottom edge would otherwise end up off the screen, and stay there.
+pub fn rescaled_position(
+    (x, y): (i32, i32),
+    metrics: FolderTileMetrics,
+    old_scale: f64,
+    new_scale: f64,
+    primary: &MonitorDescriptor,
+) -> Option<(i32, i32)> {
+    let (old_w, old_h) = window_px(metrics, old_scale);
+    let (cx, cy) = (x + old_w / 2, y + old_h / 2);
+    if !primary.bounds.contains(cx, cy) {
+        return None;
+    }
+    let ratio = new_scale / old_scale;
+    let scaled = |centre: i32, origin: i32| {
+        (f64::from(origin) + f64::from(centre - origin) * ratio).round_ties_even() as i32
+    };
+    let (new_w, new_h) = window_px(metrics, new_scale);
+    let x = scaled(cx, primary.bounds.left) - new_w / 2;
+    let y = scaled(cy, primary.bounds.top) - new_h / 2;
+
+    let boxed = box_at(x, y, metrics, new_scale);
+    let (box_x, box_y) = PositionMath::clamp_to_work_area(
+        boxed.left,
+        boxed.top,
+        boxed.width,
+        boxed.height,
+        primary.work_area,
+    );
+    Some((x + box_x - boxed.left, y + box_y - boxed.top))
 }
 
 /// Persists a folder's position to both `TileLayoutStore` (`poc-layout-*.json`)
@@ -456,6 +500,47 @@ mod tests {
                 "snapped box {snapped_box} must not overlap obstacle {obstacle}"
             );
         }
+    }
+
+    #[test]
+    fn rescaled_folders_keep_their_place_and_stay_on_screen() {
+        FolderTileMetrics::set_desktop_icon_size(48.0);
+        let primary = MonitorDescriptor {
+            bounds: RectInt::new(0, 0, 1920, 1080),
+            work_area: RectInt::new(0, 0, 1920, 1020),
+            is_primary: true,
+            ..Default::default()
+        };
+        let m = FolderTileMetrics::for_folder_size(
+            FolderSize::Medium,
+            FALLBACK_CELL_WIDTH_DIP,
+            FALLBACK_CELL_HEIGHT_DIP,
+        );
+        let centre = |(x, y): (i32, i32), scale: f64| {
+            let (w, h) = window_px(m, scale);
+            (x + w / 2, y + h / 2)
+        };
+
+        // 125 % to 150 %: the centre moves by the same ratio, and back again.
+        let start = (600, 300);
+        let up = rescaled_position(start, m, 1.25, 1.5, &primary).unwrap();
+        let (cx, cy) = centre(start, 1.25);
+        let (ux, uy) = centre(up, 1.5);
+        assert!((f64::from(cx) * 1.2 - f64::from(ux)).abs() <= 1.0);
+        assert!((f64::from(cy) * 1.2 - f64::from(uy)).abs() <= 1.0);
+        let back = rescaled_position(up, m, 1.5, 1.25, &primary).unwrap();
+        assert!((back.0 - start.0).abs() <= 1 && (back.1 - start.1).abs() <= 1);
+
+        // Near the right and bottom edges it stops at the edge.
+        for scale in [1.5, 2.0] {
+            let spot = rescaled_position((1666, 800), m, 1.25, scale, &primary).unwrap();
+            let boxed = box_at(spot.0, spot.1, m, scale);
+            assert_eq!(boxed.right(), 1920);
+            assert!(boxed.bottom() <= 1020);
+        }
+
+        // A folder on another monitor is left alone.
+        assert!(rescaled_position((2200, 300), m, 1.25, 1.5, &primary).is_none());
     }
 
     #[test]

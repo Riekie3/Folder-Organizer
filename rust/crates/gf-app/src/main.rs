@@ -47,8 +47,8 @@ use gf_core::folders::FolderManager;
 use gf_core::icons::ItemIconFiles;
 use gf_core::launch::{LaunchRequest, Launcher};
 use gf_core::layout::{
-    DesktopGrid, FolderTileMetrics, MonitorDisplacementManager, RectInt, TileLayout,
-    TileLayoutStore,
+    DesktopGrid, FolderPlacement, FolderTileMetrics, MonitorDescriptor, MonitorDisplacementManager,
+    RectInt, TileLayout, TileLayoutStore,
 };
 use gf_core::log::DiagnosticService;
 use gf_core::model::{
@@ -97,8 +97,9 @@ use monitors::{
     MONITOR_DEBOUNCE_TIMER_ID, MonitorService, apply_monitors_changed, register_folder_placement,
 };
 use placement::{
-    TILE_SETTLE_TIMER_ID, TileSettle, collect_obstacles, find_free_spot, has_restored_position,
-    migrate_layout_to_v2, move_folder_to_monitor, save_position, snap_dropped_position, window_px,
+    RESCALE_SETTLE_MS, RESCALE_TIMER_ID, TILE_SETTLE_TIMER_ID, TileSettle, collect_obstacles,
+    find_free_spot, has_restored_position, migrate_layout_to_v2, move_folder_to_monitor,
+    save_position, snap_dropped_position, window_px,
 };
 use popup::{FolderPopup, PopupItemAction};
 use recovery::{
@@ -493,6 +494,17 @@ fn run_ui(
     let desktop_ready = host.refresh_desktop();
     create_missing_tiles!();
     let mut active_settle: Option<TileSettle> = None;
+    // The monitors the folders are placed for, to tell what a display change changed.
+    let mut placed_monitors = monitor_service.monitors().to_vec();
+    let mut placed_primary = monitor_service.primary_monitor();
+    let mut save_rescaled = false;
+    macro_rules! finish_tile_settle {
+        () => {
+            if let Some(settle) = active_settle.take() {
+                let _ = settle.finish(&tile_surfaces, host.as_ref());
+            }
+        };
+    }
     set_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID, MEMORY_TRIM_DELAY_MS);
     if let (Some(watcher), Some(desktop)) = (shell_watcher.as_mut(), host.desktop()) {
         watcher.watch(desktop.progman);
@@ -2301,18 +2313,81 @@ fn run_ui(
                 FALLBACK_CELL_WIDTH_DIP,
                 FALLBACK_CELL_HEIGHT_DIP,
             );
-            let scale = monitor_service.primary_monitor().dpi_scale.max(0.5);
-            let tile_w = (medium.window_width() * scale).round() as i32;
-            let tile_h = (medium.window_height() * scale).round() as i32;
-            apply_monitors_changed(
-                &mut displacement,
-                monitor_service.monitors(),
-                tile_w,
-                tile_h,
+            let primary = monitor_service.primary_monitor();
+            if monitor_service.monitors() != placed_monitors {
+                finish_tile_settle!();
+                let old_scale = placed_primary.dpi_scale.max(0.5);
+                let scale = primary.dpi_scale.max(0.5);
+                let scale_changed = (scale - old_scale).abs() > 0.01;
+                // With a new resolution, the relative positions already place
+                // the folders. That is temporary, like in C#: the old resolution
+                // brings the saved positions back.
+                let same_screen =
+                    primary.key == placed_primary.key && primary.bounds == placed_primary.bounds;
+                let before: Vec<_> = displacement.placements().cloned().collect();
+                let (tile_w, tile_h) = window_px(medium, scale);
+                apply_monitors_changed(
+                    &mut displacement,
+                    monitor_service.monitors(),
+                    tile_w,
+                    tile_h,
+                    host.as_ref(),
+                    &tile_surfaces,
+                );
+                if scale_changed {
+                    log.log_info(&format!(
+                        "Display scale changed from {:.0} % to {:.0} %; moving the folders with it",
+                        old_scale * 100.0,
+                        scale * 100.0
+                    ));
+                    if same_screen {
+                        rescale_tiles(
+                            &before,
+                            old_scale,
+                            scale,
+                            &primary,
+                            host.as_ref(),
+                            &tile_surfaces,
+                            &mut displacement,
+                            monitor_service.monitors(),
+                        );
+                    }
+                    save_rescaled = same_screen;
+                    set_timer(dispatch_hwnd, RESCALE_TIMER_ID, RESCALE_SETTLE_MS);
+                }
+                placed_monitors = monitor_service.monitors().to_vec();
+                placed_primary = primary;
+            }
+            schedule_backdrop_refresh(dispatch_hwnd);
+        }
+        WM_TIMER if wparam.0 == RESCALE_TIMER_ID => {
+            kill_timer(dispatch_hwnd, RESCALE_TIMER_ID);
+            finish_tile_settle!();
+            let desktop = read_desktop_grid(
+                placed_primary.work_area,
+                placed_primary.dpi_scale.max(0.5),
+                &log,
+            );
+            cell_dip = (desktop.0, desktop.1);
+            fit_tiles_after_rescale(
+                desktop,
+                &placed_primary,
+                &settings,
+                save_rescaled,
                 host.as_ref(),
                 &tile_surfaces,
+                &mut displacement,
+                monitor_service.monitors(),
+                &mut folder_manager,
+                &mut tile_layout,
+                &layout_store,
             );
-            schedule_backdrop_refresh(dispatch_hwnd);
+            refresh_all_tile_backdrops(
+                &mut wallpaper_service,
+                &tile_surfaces,
+                placed_primary.dpi_scale,
+            );
+            set_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID, MEMORY_TRIM_DELAY_MS);
         }
         WM_TIMER if wparam.0 == BACKDROP_REFRESH_TIMER_ID => {
             kill_timer(dispatch_hwnd, BACKDROP_REFRESH_TIMER_ID);
@@ -2356,6 +2431,7 @@ fn run_ui(
     kill_timer(dispatch_hwnd, BACKDROP_REFRESH_TIMER_ID);
     kill_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID);
     kill_timer(dispatch_hwnd, UPDATE_TIMER_ID);
+    kill_timer(dispatch_hwnd, RESCALE_TIMER_ID);
     monitor_service.dispose();
     recovery.dispose();
     if let Some(w) = active_settings.take()
@@ -2622,6 +2698,116 @@ fn create_missing_tiles(
     }
 }
 
+/// Moves the folders on the primary monitor along with its new scale. `before`
+/// holds their placements from before the change: Windows may already have
+/// moved the windows themselves.
+#[allow(clippy::too_many_arguments)]
+fn rescale_tiles(
+    before: &[FolderPlacement],
+    old_scale: f64,
+    scale: f64,
+    primary: &MonitorDescriptor,
+    host: &dyn DesktopHost,
+    surfaces: &[DesktopSurface],
+    displacement: &mut MonitorDisplacementManager,
+    monitors: &[MonitorDescriptor],
+) {
+    for surface in surfaces.iter().filter(|s| s.is_alive()) {
+        let Some(metrics) = tile_metrics(surface) else {
+            continue;
+        };
+        let Some(was) = before
+            .iter()
+            .find(|p| p.folder_id.eq_ignore_ascii_case(surface.id()))
+        else {
+            continue;
+        };
+        let spot = (was.absolute_x, was.absolute_y);
+        if let Some((x, y)) = placement::rescaled_position(spot, metrics, old_scale, scale, primary)
+        {
+            let (w, h) = window_px(metrics, scale);
+            host.move_surface(surface, x, y);
+            displacement.set_position(surface.id(), x, y, monitors, w, h, false);
+        }
+    }
+}
+
+/// Fits the folders to the desktop grid once Explorer has laid its icons out at
+/// the new scale (`PocController.OnRescaleSettled`). `desktop` comes from
+/// [`read_desktop_grid`]. With `save` off, the positions are only for now.
+#[allow(clippy::too_many_arguments)]
+fn fit_tiles_after_rescale(
+    (cell_w, cell_h, grid, icon_cells): (f64, f64, DesktopGrid, Vec<RectInt>),
+    primary: &MonitorDescriptor,
+    settings: &AppSettings,
+    save: bool,
+    host: &dyn DesktopHost,
+    surfaces: &[DesktopSurface],
+    displacement: &mut MonitorDisplacementManager,
+    monitors: &[MonitorDescriptor],
+    folder_manager: &mut FolderManager,
+    layout: &mut TileLayout,
+    store: &TileLayoutStore,
+) {
+    let scale = primary.dpi_scale.max(0.5);
+
+    // The new cell size first, so folder sizes follow it around their centres.
+    let mut spots = Vec::new();
+    for (index, surface) in surfaces.iter().enumerate().filter(|(_, s)| s.is_alive()) {
+        let (Some(folder), Some(window), Some(before), Some(spot)) = (
+            folder_manager.get_folder(surface.id()).cloned(),
+            surface.window(),
+            tile_metrics(surface),
+            displacement.get_placement(surface.id()),
+        ) else {
+            continue;
+        };
+        let after = FolderTileMetrics::for_folder_size(folder.size, cell_w, cell_h);
+        let (old_w, old_h) = window_px(before, scale);
+        let (new_w, new_h) = window_px(after, scale);
+        let x = spot.absolute_x + (old_w - new_w) / 2;
+        let y = spot.absolute_y + (old_h - new_h) / 2;
+        let _ = window
+            .with_handler::<FolderTile, _>(|t| t.apply(&folder, after, settings.show_item_count));
+        let _ = window.set_size_dips(after.window_width() as f32, after.window_height() as f32);
+        window.invalidate();
+        host.move_surface(surface, x, y);
+        spots.push((index, after, (x, y)));
+    }
+
+    for (index, metrics, (x, y)) in spots {
+        let surface = &surfaces[index];
+        let boxed = placement::box_at(x, y, metrics, scale);
+        let centre = (boxed.left + boxed.width / 2, boxed.top + boxed.height / 2);
+        let mut spot = (x, y);
+        if primary.bounds.contains(centre.0, centre.1) {
+            let obstacles = collect_obstacles(&icon_cells, surfaces, scale, Some(surface.id()));
+            if settings.snap_to_grid || obstacles.iter().any(|o| o.intersects(boxed)) {
+                spot = snap_dropped_position(x, y, metrics, scale, &grid, &obstacles);
+                host.move_surface(surface, spot.0, spot.1);
+            }
+        }
+        if !save {
+            continue;
+        }
+        let (w, h) = window_px(metrics, scale);
+        displacement.set_position(surface.id(), spot.0, spot.1, monitors, w, h, false);
+        // A folder waiting for its own monitor keeps the position saved there.
+        if displacement
+            .get_placement(surface.id())
+            .is_some_and(|p| !p.is_displaced)
+        {
+            save_position(layout, store, folder_manager, surface.id(), spot.0, spot.1);
+        }
+    }
+}
+
+fn tile_metrics(surface: &DesktopSurface) -> Option<FolderTileMetrics> {
+    surface
+        .window()
+        .and_then(|w| w.with_handler::<FolderTile, _>(|t| t.metrics()))
+}
+
 /// The folders that should have a tile on the desktop.
 fn visible_folder_ids(manager: &FolderManager) -> Vec<String> {
     let visible = manager.folders().iter().filter(|f| f.is_visible);
@@ -2886,6 +3072,135 @@ fn read_desktop_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitors::tests::StubHost;
+
+    /// Four medium folders on a 125 % screen, two of them near the right edge.
+    #[test]
+    fn scale_change_moves_folders_with_it_and_fits_them_to_the_new_grid() {
+        FolderTileMetrics::set_desktop_icon_size(48.0);
+        let root = std::env::temp_dir().join(format!("gf-rescale-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = FolderManager::new(Arc::new(ConfigurationManager::new(Some(
+            &root.join("data"),
+        ))));
+        let store = TileLayoutStore::new(root.join("layout.json"));
+        let mut layout = TileLayout::default();
+        let screen = |scale: f64| MonitorDescriptor {
+            key: "DISPLAY1".to_owned(),
+            bounds: RectInt::new(0, 0, 1920, 1080),
+            work_area: RectInt::new(0, 0, 1920, 1080 - (48.0 * scale) as i32),
+            is_primary: true,
+            dpi_scale: scale,
+            ..Default::default()
+        };
+        let cells = |scale: f64| {
+            let (w, h) = (FALLBACK_CELL_WIDTH_DIP, FALLBACK_CELL_HEIGHT_DIP);
+            let (pw, ph) = ((w * scale).round() as i32, (h * scale).round() as i32);
+            (
+                pw,
+                ph,
+                DesktopGrid::create(screen(scale).work_area, pw, ph, &[]),
+            )
+        };
+        let metrics = FolderTileMetrics::for_folder_size(
+            FolderSize::Medium,
+            FALLBACK_CELL_WIDTH_DIP,
+            FALLBACK_CELL_HEIGHT_DIP,
+        );
+
+        let old = [screen(1.25)];
+        let mut displacement = MonitorDisplacementManager::new();
+        let mut host = StubHost::new();
+        let mut surfaces = Vec::new();
+        let (w, h, _) = cells(1.25);
+        for (folder, (column, row)) in
+            manager
+                .folders()
+                .iter()
+                .zip([(3, 0), (5, 2), (18, 0), (19, 1)])
+        {
+            let block = RectInt::new(column * w, row * h, w, h);
+            let (x, y) = placement::position_for(block, metrics, 1.25);
+            register_folder_placement(
+                &mut displacement,
+                &folder.id,
+                x,
+                y,
+                window_px(metrics, 1.25),
+                &old,
+            );
+            let tile = FolderTile::new(folder, metrics);
+            let size = tile.window_size_dips();
+            surfaces.push(
+                host.create_surface(&folder.id, Box::new(tile), x, y, size)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(surfaces.len(), 4);
+
+        // The scale goes up; Windows has already moved one of the windows.
+        let before: Vec<_> = displacement.placements().cloned().collect();
+        host.move_surface(&surfaces[1], 0, 0);
+        let new = [screen(1.5)];
+        apply_monitors_changed(&mut displacement, &new, 150, 150, &host, &surfaces);
+        rescale_tiles(
+            &before,
+            1.25,
+            1.5,
+            &new[0],
+            &host,
+            &surfaces,
+            &mut displacement,
+            &new,
+        );
+
+        let (cell_w, cell_h, grid) = cells(1.5);
+        // An icon Explorer put where the first folder would go.
+        let taken = RectInt::new(3 * cell_w, 0, cell_w, cell_h);
+        let desktop = (
+            FALLBACK_CELL_WIDTH_DIP,
+            FALLBACK_CELL_HEIGHT_DIP,
+            grid,
+            vec![taken],
+        );
+        let settings = AppSettings::default();
+        assert!(settings.snap_to_grid);
+        fit_tiles_after_rescale(
+            desktop,
+            &new[0],
+            &settings,
+            true,
+            &host,
+            &surfaces,
+            &mut displacement,
+            &new,
+            &mut manager,
+            &mut layout,
+            &store,
+        );
+
+        let moves = host.moves.borrow();
+        let mut boxes = vec![taken];
+        for surface in &surfaces {
+            let (_, x, y) = moves.iter().rev().find(|m| m.0 == surface.id()).unwrap();
+            let boxed = placement::box_at(*x, *y, metrics, 1.5);
+            assert!(boxed.left >= 0 && boxed.top >= 0, "{boxed}");
+            assert!(boxed.right() <= 1920 && boxed.bottom() <= 1008, "{boxed}");
+            assert!(
+                !boxes.iter().any(|b| b.intersects(boxed)),
+                "{boxed} overlaps"
+            );
+            boxes.push(boxed);
+            let saved = layout.find(surface.id()).unwrap();
+            assert_eq!((saved.x, saved.y), (*x, *y));
+            let placed = displacement.get_placement(surface.id()).unwrap();
+            assert_eq!((placed.absolute_x, placed.absolute_y), (*x, *y));
+        }
+        // The folder away from the edges kept its cell.
+        assert_eq!((boxes[2].left / cell_w, boxes[2].top / cell_h), (5, 2));
+        drop(moves);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn add_paths_to_folder_resolves_files_folders_and_urls() {
