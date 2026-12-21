@@ -57,6 +57,18 @@ pub struct FolderPlacement {
     pub absolute_x: i32,
     pub absolute_y: i32,
     pub is_displaced: bool,
+    /// The exact spot the folder was put in on its home monitor.
+    pub home_spot: Option<HomeSpot>,
+}
+
+/// An exact position and the work area it was chosen in. The relative position
+/// can't express it: a tile window is larger than its desktop cell, so in a cell
+/// at the screen's edge its transparent margin reaches past the work area.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomeSpot {
+    pub x: i32,
+    pub y: i32,
+    pub work_area: RectInt,
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +125,7 @@ impl MonitorDisplacementManager {
             absolute_x: 0,
             absolute_y: 0,
             is_displaced: false,
+            home_spot: None,
         };
 
         Self::recalculate_single(&mut placement, active_monitors, tile_width, tile_height);
@@ -161,6 +174,14 @@ impl MonitorDisplacementManager {
         if let Some(home) = home_monitor {
             // Home monitor is online: restore to home position.
             placement.is_displaced = false;
+            // Nothing changed for this folder, or its monitor is back as it was.
+            if let Some(spot) = placement.home_spot
+                && spot.work_area == home.work_area
+            {
+                placement.absolute_x = spot.x;
+                placement.absolute_y = spot.y;
+                return;
+            }
             let (x, y) = PositionMath::to_absolute(
                 placement.relative_x,
                 placement.relative_y,
@@ -206,9 +227,13 @@ impl MonitorDisplacementManager {
             return;
         };
 
-        let monitor_under_point = active_monitors
+        // Unlike C#, the centre decides: the corner of a tile in the top row is
+        // above its own monitor.
+        let (center_x, center_y) = (pixel_x + tile_width / 2, pixel_y + tile_height / 2);
+        let monitor_under_center = active_monitors
             .iter()
-            .find(|monitor| monitor.bounds.contains(pixel_x, pixel_y))
+            .find(|monitor| monitor.bounds.contains(center_x, center_y));
+        let monitor_under_point = monitor_under_center
             .or_else(|| active_monitors.iter().find(|monitor| monitor.is_primary))
             .or_else(|| active_monitors.first());
         let Some(monitor) = monitor_under_point else {
@@ -223,17 +248,26 @@ impl MonitorDisplacementManager {
             monitor.work_area,
         );
 
-        if placement.is_displaced && !keep_here {
-            // Displaced folder dragged on fallback monitor: update coordinates
-            // only, keep home saved.
-            placement.absolute_x = clamped_x;
-            placement.absolute_y = clamped_y;
+        // Keep the exact spot unless the folder would be off every screen.
+        let (x, y) = if monitor_under_center.is_some() {
+            (pixel_x, pixel_y)
         } else {
+            (clamped_x, clamped_y)
+        };
+        placement.absolute_x = x;
+        placement.absolute_y = y;
+
+        // A displaced folder dragged on the fallback monitor only updates its
+        // coordinates and keeps its home saved.
+        if !placement.is_displaced || keep_here {
             // Re-home or normal move.
             placement.home_monitor_key = monitor.key.clone();
             placement.is_displaced = false;
-            placement.absolute_x = clamped_x;
-            placement.absolute_y = clamped_y;
+            placement.home_spot = Some(HomeSpot {
+                x,
+                y,
+                work_area: monitor.work_area,
+            });
 
             let (rel_x, rel_y) = PositionMath::to_relative(
                 clamped_x,
@@ -285,6 +319,11 @@ impl MonitorDisplacementManager {
         );
         placement.absolute_x = x;
         placement.absolute_y = y;
+        placement.home_spot = Some(HomeSpot {
+            x,
+            y,
+            work_area: target.work_area,
+        });
         true
     }
 }
@@ -457,6 +496,55 @@ mod tests {
         assert!(!p.is_displaced);
         assert_eq!(p.home_monitor_key, m1.key); // Re-homed to Monitor1
         assert_eq!((p.absolute_x, p.absolute_y), (400, 400));
+    }
+
+    #[test]
+    fn edge_folder_keeps_its_exact_spot_when_its_monitor_is_unchanged() {
+        let mut mgr = MonitorDisplacementManager::new();
+        let (m1, m2) = (monitor1(), monitor2());
+        let both = [m1.clone(), m2.clone()];
+        for (id, x) in [("work", 241), ("games", 2200)] {
+            mgr.register_folder(id, None, 0.0, 0.0, &both, TILE_W, TILE_H);
+            mgr.set_position(id, x, -31, &both, TILE_W, TILE_H, true);
+        }
+        let spot = |mgr: &MonitorDisplacementManager, id: &str| {
+            let p = mgr.get_placement(id).unwrap();
+            (p.home_monitor_key.clone(), p.absolute_x, p.absolute_y)
+        };
+        let work_home = ("DISPLAY1".to_owned(), 241, -31);
+        let games_home = ("DISPLAY2".to_owned(), 2200, -31);
+        assert_eq!(spot(&mgr, "work"), work_home);
+        assert_eq!(spot(&mgr, "games"), games_home);
+
+        // A settings change that leaves the monitors alone, even when it is
+        // reported with another folder size.
+        mgr.update_monitors(&both, TILE_W + 40, TILE_H + 40);
+        assert_eq!(spot(&mgr, "work"), work_home);
+
+        // Unplugging the second monitor moves only the folder that was on it.
+        mgr.update_monitors(std::slice::from_ref(&m1), TILE_W, TILE_H);
+        assert_eq!(spot(&mgr, "work"), work_home);
+        assert!(mgr.get_placement("games").unwrap().is_displaced);
+        mgr.update_monitors(&both, TILE_W, TILE_H);
+        assert_eq!(spot(&mgr, "games"), games_home);
+
+        // A smaller resolution fits the folder in; the old one brings it back.
+        let small = MonitorDescriptor {
+            bounds: RectInt::new(0, 0, 1280, 720),
+            work_area: RectInt::new(0, 0, 1280, 680),
+            ..m1.clone()
+        };
+        mgr.update_monitors(&[small], TILE_W, TILE_H);
+        assert_eq!(mgr.get_placement("work").unwrap().absolute_y, 0);
+        mgr.update_monitors(&both, TILE_W, TILE_H);
+        assert_eq!(spot(&mgr, "work"), work_home);
+
+        // A spot on no screen at all is brought back onto the primary one.
+        mgr.set_position("work", 9000, 300, &both, TILE_W, TILE_H, true);
+        assert_eq!(
+            spot(&mgr, "work"),
+            ("DISPLAY1".to_owned(), 1920 - TILE_W, 300)
+        );
     }
 
     #[test]

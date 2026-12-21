@@ -7,9 +7,7 @@
 
 use std::sync::Arc;
 
-use gf_core::layout::{
-    FolderPlacement, MonitorDescriptor, MonitorDisplacementManager, PositionMath, RectInt,
-};
+use gf_core::layout::{FolderPlacement, MonitorDescriptor, MonitorDisplacementManager, RectInt};
 use gf_core::log::DiagnosticService;
 use gf_win::message_window::{kill_timer, set_timer};
 use gf_win::monitors::enumerate_monitors;
@@ -134,40 +132,24 @@ impl Drop for MonitorService {
     }
 }
 
-/// Registers a folder tile with [`MonitorDisplacementManager`], mirroring
-/// `PocController.CreateTile`: finds the monitor containing the tile centre
-/// (or falls back to `primary`) and stores its work-area-relative coordinates.
+/// Registers a folder tile with [`MonitorDisplacementManager`] at its saved
+/// position. The monitor under the tile's centre becomes its home; a position
+/// that is on no monitor is moved onto the primary one.
 pub fn register_folder_placement(
     displacement: &mut MonitorDisplacementManager,
     folder_id: &str,
     x: i32,
     y: i32,
-    tile_size_px: (i32, i32),
+    (tile_w, tile_h): (i32, i32),
     monitors: &[MonitorDescriptor],
-    primary: &MonitorDescriptor,
 ) -> FolderPlacement {
-    let (tile_w, tile_h) = tile_size_px;
-    let cx = x + tile_w / 2;
-    let cy = y + tile_h / 2;
-    let home = monitors
-        .iter()
-        .find(|m| {
-            cx >= m.bounds.left
-                && cx < m.bounds.right()
-                && cy >= m.bounds.top
-                && cy < m.bounds.bottom()
-        })
-        .unwrap_or(primary);
-    let (rel_x, rel_y) = PositionMath::to_relative(x, y, home.work_area, tile_w, tile_h);
-    displacement.register_folder(
-        folder_id,
-        Some(&home.key),
-        rel_x,
-        rel_y,
-        monitors,
-        tile_w,
-        tile_h,
-    )
+    let placement =
+        displacement.register_folder(folder_id, None, 0.0, 0.0, monitors, tile_w, tile_h);
+    displacement.set_position(folder_id, x, y, monitors, tile_w, tile_h, true);
+    displacement
+        .get_placement(folder_id)
+        .cloned()
+        .unwrap_or(placement)
 }
 
 /// Applies an updated monitor topology to all tracked desktop surfaces:
@@ -347,15 +329,8 @@ mod tests {
         let primary_only = vec![primary.clone()];
 
         let mut displacement = MonitorDisplacementManager::new();
-        let initial = register_folder_placement(
-            &mut displacement,
-            "work",
-            2200,
-            240,
-            (100, 100),
-            &both,
-            &primary,
-        );
+        let initial =
+            register_folder_placement(&mut displacement, "work", 2200, 240, (100, 100), &both);
         assert!(!initial.is_displaced);
         assert_eq!(initial.home_monitor_key, "DISPLAY2");
         assert!(initial.absolute_x >= 1920);

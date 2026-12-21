@@ -10,7 +10,7 @@ mod tile_layout;
 
 pub use desktop_grid::DesktopGrid;
 pub use folder_tile_metrics::FolderTileMetrics;
-pub use monitor::{FolderPlacement, MonitorDescriptor, MonitorDisplacementManager};
+pub use monitor::{FolderPlacement, HomeSpot, MonitorDescriptor, MonitorDisplacementManager};
 pub use position_math::PositionMath;
 pub use rect_int::RectInt;
 pub use tile_layout::{TileLayout, TileLayoutStore, TilePlacement};

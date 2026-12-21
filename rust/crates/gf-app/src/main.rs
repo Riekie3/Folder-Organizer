@@ -2539,15 +2539,8 @@ fn create_missing_tiles(
             });
         let size_dips = tile.window_size_dips();
         let (tile_w, tile_h) = window_px(metrics, scale);
-        let placement = register_folder_placement(
-            displacement,
-            &folder.id,
-            x,
-            y,
-            (tile_w, tile_h),
-            monitors,
-            &primary,
-        );
+        let placement =
+            register_folder_placement(displacement, &folder.id, x, y, (tile_w, tile_h), monitors);
         let px = placement.absolute_x;
         let py = placement.absolute_y;
 
