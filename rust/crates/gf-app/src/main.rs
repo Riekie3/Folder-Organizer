@@ -58,6 +58,7 @@ use gf_win::message_window::{
 use gf_win::native_menu::{NativeMenuItem, show_popup_menu};
 use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
+use gf_win::shell::shortcut::ShellShortcutResolver;
 use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
 use icon_cache::{IconCacheService, LoadedItemIcon};
 use monitors::{
@@ -1243,44 +1244,17 @@ fn set_tile_drag_over(surfaces: &[DesktopSurface], index: usize, drag_over: bool
     }
 }
 
-/// Basic path-to-`FolderItem` conversion used for tile drops until R6.1's full
-/// `ShellShortcutResolver` lands.
+/// Resolves a dropped or picked filesystem path into a [`FolderItem`] via
+/// [`ShellShortcutResolver`] (handling `.lnk`, `.url`, folders, executables,
+/// files, and Store app AUMIDs).
 pub(crate) fn folder_item_from_path(path: &Path) -> FolderItem {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let is_dir = path.is_dir();
-    let display_name = if is_dir {
-        path.file_name()
-    } else {
-        path.file_stem().or_else(|| path.file_name())
-    }
-    .map(|s| s.to_string_lossy().into_owned())
-    .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| path.to_string_lossy().into_owned());
-    let path_str = path.to_string_lossy().into_owned();
-
-    let (item_type, shortcut_path) = if is_dir {
-        (FolderItemType::Folder, None)
-    } else if ext == "lnk" {
-        (FolderItemType::Shortcut, Some(path_str.clone()))
-    } else if ext == "url" {
-        (FolderItemType::Url, Some(path_str.clone()))
-    } else if matches!(ext.as_str(), "exe" | "bat" | "cmd" | "com" | "msc") {
-        (FolderItemType::Executable, None)
-    } else {
-        (FolderItemType::File, None)
-    };
-
-    FolderItem {
-        item_type,
-        display_name,
-        target_path: path_str,
-        shortcut_path,
+    let raw = path.to_string_lossy();
+    ShellShortcutResolver::resolve(&raw).unwrap_or_else(|| FolderItem {
+        item_type: FolderItemType::File,
+        display_name: raw.clone().into_owned(),
+        target_path: raw.into_owned(),
         ..Default::default()
-    }
+    })
 }
 
 fn schedule_backdrop_refresh(hwnd: HWND) {
