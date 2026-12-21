@@ -17,6 +17,7 @@
 mod args;
 mod desktop;
 mod folder_editor;
+mod folder_picture;
 mod gallery;
 mod icon_cache;
 mod monitors;
@@ -26,12 +27,14 @@ mod recovery;
 mod samples;
 mod settings;
 mod tile;
+mod tile_menu;
 mod tray;
 mod updater;
 mod wallpaper;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,6 +55,7 @@ use gf_core::model::{
     AppSettings, AppTheme, FolderDef, FolderItem, FolderItemType, FolderSize, GlassAppearance,
 };
 use gf_core::popup::PopupGrid;
+use gf_core::recovery::RecoveryState;
 use gf_ui::anim::AnimationService;
 use gf_ui::appearance::AppearanceService;
 use gf_ui::dialogs::{
@@ -59,12 +63,13 @@ use gf_ui::dialogs::{
     GlassMessageResult, GlassPromptDialog,
 };
 use gf_ui::glass::window::{GlassWindow, GlassWindowOptions};
-use gf_ui::menu::{GlassMenuItem, show_glass_menu};
+use gf_ui::menu::show_glass_menu;
 use gf_ui::window::LayeredWindow;
 use gf_win::clock::LocalTimeClock;
 use gf_win::com::{ComApartment, OleApartment};
 use gf_win::desktop::primary_work_area;
 use gf_win::drop_target::{FileDropEvent, FileDropRegistration, register_file_drop};
+use gf_win::file_replace::Win32FileReplacer;
 use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, kill_timer, post_message, run_message_loop_with, set_timer,
 };
@@ -96,9 +101,19 @@ use placement::{
     migrate_layout_to_v2, move_folder_to_monitor, save_position, snap_dropped_position, window_px,
 };
 use popup::{FolderPopup, PopupItemAction};
-use recovery::{ExplorerRecoveryDriver, RECOVERY_TIMER_ID, verify_all_surfaces};
+use recovery::{
+    ExplorerRecoveryDriver, RECOVERY_TIMER_ID, has_live_tile, tiles_are_present,
+    verify_all_surfaces,
+};
 use settings::{SettingsEvent, SettingsModel, SettingsPage, SettingsWindow};
 use tile::{FALLBACK_CELL_HEIGHT_DIP, FALLBACK_CELL_WIDTH_DIP, FolderTile};
+use tile_menu::{
+    FOLDER_GLYPHS, MENU_CMD_ADD_APPLICATION, MENU_CMD_ADD_FILES, MENU_CMD_ADD_FOLDERS,
+    MENU_CMD_APPEARANCE, MENU_CMD_CHOOSE_PICTURE, MENU_CMD_DELETE, MENU_CMD_EXIT,
+    MENU_CMD_GLYPH_BASE, MENU_CMD_MOVE_MONITOR_BASE, MENU_CMD_OPEN, MENU_CMD_REMOVE_PICTURE,
+    MENU_CMD_RENAME, MENU_CMD_SETTINGS, MENU_CMD_SIZE_LARGE, MENU_CMD_SIZE_MEDIUM,
+    MENU_CMD_SIZE_SMALL, build_tile_menu, delete_folder_message, delete_folder_question,
+};
 use tray::{
     TRAY_CMD_ABOUT, TRAY_CMD_EXIT, TRAY_CMD_NEW_FOLDER, TRAY_CMD_RECOVER_NOW, TRAY_CMD_SETTINGS,
     TRAY_CMD_TOGGLE_HIDE, TRAY_CMD_TOGGLE_PAUSE, build_tray_menu,
@@ -107,7 +122,7 @@ use updater::{UPDATE_FIRST_CHECK_MS, UPDATE_INTERVAL_MS, UPDATE_TIMER_ID, Update
 use wallpaper::{BACKDROP_REFRESH_DELAY_MS, BACKDROP_REFRESH_TIMER_ID, WallpaperService};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+    WM_APP, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
 };
 
 const APP_ICO_BYTES: &[u8] = include_bytes!("../../../../assets/app.ico");
@@ -137,39 +152,12 @@ const WM_APP_POPUP_ITEM_ACTION: u32 = WM_APP + 0x25;
 const WM_APP_SETTINGS_EVENT: u32 = WM_APP + 0x26;
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 0x27;
 const WM_APP_IPC_COMMAND: u32 = WM_APP + 0x28;
-const WM_APP_IPC_EXIT: u32 = WM_APP + 0x29;
+/// A folder window is gone, on purpose or not.
+const WM_APP_TILE_LOST: u32 = WM_APP + 0x29;
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 0x2A;
 
 const MEMORY_TRIM_TIMER_ID: usize = 0x4746_0301;
 const MEMORY_TRIM_DELAY_MS: u32 = 5_000;
-
-const MENU_CMD_OPEN: u32 = 1;
-const MENU_CMD_RENAME: u32 = 2;
-const MENU_CMD_ADD_APPLICATION: u32 = 3;
-const MENU_CMD_ADD_FILES: u32 = 4;
-const MENU_CMD_ADD_FOLDERS: u32 = 5;
-const MENU_CMD_APPEARANCE: u32 = 6;
-const MENU_CMD_DELETE: u32 = 7;
-const MENU_CMD_SETTINGS: u32 = 8;
-const MENU_CMD_SIZE_SMALL: u32 = 10;
-const MENU_CMD_SIZE_MEDIUM: u32 = 11;
-const MENU_CMD_SIZE_LARGE: u32 = 12;
-const MENU_CMD_CHOOSE_PICTURE: u32 = 20;
-const MENU_CMD_REMOVE_PICTURE: u32 = 21;
-const MENU_CMD_EXIT: u32 = 99;
-const MENU_CMD_GLYPH_BASE: u32 = 500;
-const MENU_CMD_MOVE_MONITOR_BASE: u32 = 1000;
-
-const FOLDER_GLYPHS: &[&str] = &[
-    "Briefcase",
-    "Gamepad",
-    "Play",
-    "Gear",
-    "Code",
-    "Palette",
-    "Document",
-    "Folder",
-];
 
 type PendingDrops = Arc<Mutex<Vec<(usize, Vec<PathBuf>)>>>;
 type PendingTilePoint = Arc<Mutex<Option<(usize, i32, i32)>>>;
@@ -180,6 +168,9 @@ type PendingItemActions = Arc<Mutex<Vec<PopupItemAction>>>;
 /// Open popup state: `_drop_reg` is declared before `window` so `RevokeDragDrop`
 /// runs while the popup HWND is still alive.
 struct ActivePopup {
+    /// Counts up with every popup, so a late close message from an earlier
+    /// popup never closes the one that replaced it.
+    id: usize,
     tile_index: usize,
     _drop_reg: Option<FileDropRegistration>,
     window: LayeredWindow,
@@ -312,12 +303,7 @@ fn run_gallery() -> Result<u8, String> {
             );
         }
         WM_APP_GALLERY_CLOSE => {
-            let _ = post_message(
-                dispatch_hwnd,
-                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            let _ = post_message(dispatch_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         _ => {}
     });
@@ -344,6 +330,9 @@ fn run_ui(
     let ipc_cmd_q = Arc::clone(&ipc_commands);
     let ipc_hwnd_raw = dispatch_hwnd.0 as usize;
     let ipc_exit_hwnd_raw = dispatch_hwnd.0 as usize;
+    let exit_requested = Arc::new(AtomicBool::new(false));
+    let exit_flag = Arc::clone(&exit_requested);
+    let exit_log = Arc::clone(&log);
     let single_instance = match SingleInstanceGuard::acquire(
         SingleInstanceNames::current_identity(),
         move |cmd| {
@@ -355,7 +344,11 @@ fn run_ui(
         },
         move || {
             let target = HWND(ipc_exit_hwnd_raw as *mut core::ffi::c_void);
-            let _ = post_message(target, WM_APP_IPC_EXIT, WPARAM(0), LPARAM(0));
+            exit_flag.store(true, Ordering::SeqCst);
+            exit_log.log_info("Received external exit signal; shutting down cleanly");
+            // WM_CLOSE works in every message loop, so an open menu or dialog
+            // closes too instead of holding up the exit.
+            let _ = post_message(target, WM_CLOSE, WPARAM(0), LPARAM(0));
         },
     ) {
         Ok(Some(guard)) => Some(guard),
@@ -387,7 +380,10 @@ fn run_ui(
         }
     };
 
-    let config = Arc::new(ConfigurationManager::new(Some(paths.base_app_data_dir())));
+    let config = Arc::new(ConfigurationManager::with_replacer(
+        Some(paths.base_app_data_dir()),
+        Box::new(Win32FileReplacer),
+    ));
     let mut folder_manager = FolderManager::new(Arc::clone(&config));
     folder_manager.set_item_icons_directory(paths.item_icons_dir());
     let mut settings = config.load_settings();
@@ -402,14 +398,14 @@ fn run_ui(
     if tray_mode {
         log.log_info("GlassFolders started in --tray mode. Waiting for Windows shell...");
         let delay = settings.startup_delay_seconds.max(0) as u32;
-        if !wait_for_shell_ready(Duration::from_secs(30), delay) {
+        let cancelled = || exit_requested.load(Ordering::SeqCst);
+        if !wait_for_shell_ready(Duration::from_secs(30), delay, cancelled) && !cancelled() {
             log.log_warn(
                 "Timed out waiting for Windows shell window to be ready.",
                 None,
             );
         }
     }
-    let folders = select_visible_folders(&folder_manager);
     let mut grid = PopupGrid::from_settings(&settings);
     let mut appearance = GlassAppearance::from_settings(&settings);
     let mut appearance_service = AppearanceService::new();
@@ -436,7 +432,7 @@ fn run_ui(
             layout_path.display()
         ));
     }
-    let layout_store = TileLayoutStore::new(layout_path);
+    let layout_store = TileLayoutStore::with_replacer(layout_path, Box::new(Win32FileReplacer));
     let mut tile_layout = layout_store.load();
 
     let watch_hwnd = dispatch_hwnd;
@@ -461,35 +457,54 @@ fn run_ui(
     let mut displacement = MonitorDisplacementManager::new();
     let mut wallpaper_service = WallpaperService::new(Arc::clone(&log));
     let mut host = create_desktop_host(host_kind);
-    let (mut tile_surfaces, mut drop_registrations, mut cell_dip) = create_desktop_tiles(
-        host.as_mut(),
-        &folders,
-        &settings,
-        &mut folder_manager,
-        &mut tile_layout,
-        &layout_store,
-        &monitor_service,
-        &mut displacement,
-        dispatch_hwnd,
-        TileEventQueues {
-            pending_drops: Arc::clone(&pending_drops),
-            pending_drag_move: Arc::clone(&pending_drag_move),
-            pending_drag_end: Arc::clone(&pending_drag_end),
-            pending_context_menu: Arc::clone(&pending_context_menu),
-        },
-        &log,
-    );
+    let tile_queues = TileEventQueues {
+        pending_drops: Arc::clone(&pending_drops),
+        pending_drag_move: Arc::clone(&pending_drag_move),
+        pending_drag_end: Arc::clone(&pending_drag_end),
+        pending_context_menu: Arc::clone(&pending_context_menu),
+    };
+    let mut tile_surfaces: Vec<DesktopSurface> = Vec::new();
+    let mut drop_registrations: Vec<Option<FileDropRegistration>> = Vec::new();
+    let mut cell_dip = (FALLBACK_CELL_WIDTH_DIP, FALLBACK_CELL_HEIGHT_DIP);
+    let mut folders_hidden = false;
+    let mut is_paused = false;
+    // Gives every visible folder that has no tile a new one.
+    macro_rules! create_missing_tiles {
+        () => {
+            create_missing_tiles(
+                host.as_mut(),
+                &settings,
+                &mut folder_manager,
+                &mut tile_layout,
+                &layout_store,
+                &monitor_service,
+                &mut displacement,
+                &mut wallpaper_service,
+                &mut tile_surfaces,
+                &mut drop_registrations,
+                &mut cell_dip,
+                tiles_should_be_visible(folders_hidden, is_paused),
+                dispatch_hwnd,
+                &tile_queues,
+                &log,
+            )
+        };
+    }
+    let desktop_ready = host.refresh_desktop();
+    create_missing_tiles!();
     let mut active_settle: Option<TileSettle> = None;
-    refresh_all_tile_backdrops(
-        &mut wallpaper_service,
-        &tile_surfaces,
-        monitor_service.primary_monitor().dpi_scale,
-    );
     set_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID, MEMORY_TRIM_DELAY_MS);
     if let (Some(watcher), Some(desktop)) = (shell_watcher.as_mut(), host.desktop()) {
         watcher.watch(desktop.progman);
     }
     let mut recovery = ExplorerRecoveryDriver::new(Arc::clone(&log), Some(dispatch_hwnd), None);
+    if !desktop_ready {
+        log.log_warn(
+            "Desktop not ready at startup; waiting for it to appear",
+            None,
+        );
+        recovery.recover_now();
+    }
     let mut update_controller = UpdateController::new();
     set_timer(dispatch_hwnd, UPDATE_TIMER_ID, UPDATE_FIRST_CHECK_MS);
     let mut tray_icon = match TrayIcon::new(dispatch_hwnd, 1, APP_ICO_BYTES) {
@@ -499,8 +514,7 @@ fn run_ui(
             None
         }
     };
-    let mut folders_hidden = false;
-    let mut is_paused = false;
+    let mut popup_count = 0usize;
     let mut active_popup: Option<ActivePopup> = None;
     let mut active_settings: Option<SettingsWindow> = None;
     let mut pending_settings_page: Option<SettingsPage> = None;
@@ -530,10 +544,7 @@ fn run_ui(
             let Some(surface) = tile_surfaces.get(index) else {
                 return;
             };
-            let folder = folder_manager
-                .get_folder(surface.id())
-                .cloned()
-                .or_else(|| folders.get(index).cloned());
+            let folder = folder_manager.get_folder(surface.id()).cloned();
             let Some(folder) = folder else {
                 return;
             };
@@ -544,6 +555,8 @@ fn run_ui(
                 rect.right - rect.left,
                 rect.bottom - rect.top,
             );
+            popup_count += 1;
+            let popup_id = popup_count;
             let close_hwnd = dispatch_hwnd;
             let reorder_hwnd = dispatch_hwnd;
             let add_hwnd = dispatch_hwnd;
@@ -560,7 +573,8 @@ fn run_ui(
                 settings.check_missing_targets,
                 anchor,
                 move || {
-                    let _ = post_message(close_hwnd, WM_APP_POPUP_CLOSE, WPARAM(index), LPARAM(0));
+                    let _ =
+                        post_message(close_hwnd, WM_APP_POPUP_CLOSE, WPARAM(popup_id), LPARAM(0));
                 },
                 |item| {
                     ShellLauncher::launch_item(&item);
@@ -584,32 +598,14 @@ fn run_ui(
             ) {
                 Ok(popup_window) => {
                     set_tile_open(&tile_surfaces, index, true);
-                    let dpi_scale = f64::from(popup_window.dpi().max(96)) / 96.0;
-                    let icon_px = (appearance.icon_size * dpi_scale).round().max(16.0) as u32;
-                    let mut missing = Vec::new();
-                    let mut cached_any = false;
-                    for item in &folder.items {
-                        if let Some(icon) = icon_cache.try_get_cached(item, icon_px) {
-                            let _ = popup_window.with_handler::<FolderPopup, _>(|p| {
-                                p.set_item_icon(item.id.clone(), icon);
-                            });
-                            cached_any = true;
-                        } else {
-                            missing.push(item.clone());
-                        }
-                    }
-                    if cached_any {
-                        popup_window.invalidate();
-                    }
-                    if !missing.is_empty() {
-                        icon_cache.load_missing(
-                            missing,
-                            icon_px,
-                            dispatch_hwnd,
-                            WM_APP_ICON_READY,
-                            Arc::clone(&pending_icons),
-                        );
-                    }
+                    load_popup_icons(
+                        &popup_window,
+                        &folder.items,
+                        &appearance,
+                        &mut icon_cache,
+                        dispatch_hwnd,
+                        &pending_icons,
+                    );
                     let drop_hwnd_raw = dispatch_hwnd.0 as usize;
                     let drop_queue = Arc::clone(&pending_popup_drops);
                     let drop_reg = register_file_drop(popup_window.hwnd(), move |event| {
@@ -645,8 +641,9 @@ fn run_ui(
                         }
                     })
                     .ok();
-                    log.log_info(&format!("Opened prototype popup for '{}'", folder.name));
+                    log.log_info(&format!("Opened popup for '{}'", folder.name));
                     active_popup = Some(ActivePopup {
+                        id: popup_id,
                         tile_index: index,
                         _drop_reg: drop_reg,
                         window: popup_window,
@@ -681,11 +678,11 @@ fn run_ui(
             }
         }
         WM_APP_POPUP_CLOSE => {
-            if let Some(old) = active_popup.take() {
+            if let Some(old) = active_popup.take_if(|open| open.id == wparam.0) {
                 set_tile_open(&tile_surfaces, old.tile_index, false);
-                last_popup_closed = Some((wparam.0, Instant::now()));
+                last_popup_closed = Some((old.tile_index, Instant::now()));
                 set_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID, MEMORY_TRIM_DELAY_MS);
-                log.log_info("Closed prototype popup");
+                log.log_info("Closed popup");
             }
         }
         WM_APP_POPUP_REORDER => {
@@ -741,28 +738,14 @@ fn run_ui(
                         let _ = open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
                             p.refresh_folder(updated.clone(), ctx);
                         });
-                        let dpi_scale = f64::from(open.window.dpi().max(96)) / 96.0;
-                        let icon_px = (appearance.icon_size * dpi_scale).round().max(16.0) as u32;
-                        let mut missing = Vec::new();
-                        for item in &added {
-                            if let Some(icon) = icon_cache.try_get_cached(item, icon_px) {
-                                let _ = open.window.with_handler::<FolderPopup, _>(|p| {
-                                    p.set_item_icon(item.id.clone(), icon);
-                                });
-                            } else {
-                                missing.push(item.clone());
-                            }
-                        }
-                        if !missing.is_empty() {
-                            icon_cache.load_missing(
-                                missing,
-                                icon_px,
-                                dispatch_hwnd,
-                                WM_APP_ICON_READY,
-                                Arc::clone(&pending_icons),
-                            );
-                        }
-                        open.window.invalidate();
+                        load_popup_icons(
+                            &open.window,
+                            &added,
+                            &appearance,
+                            &mut icon_cache,
+                            dispatch_hwnd,
+                            &pending_icons,
+                        );
                         if let Some(win) = surface.window() {
                             let _ = win.with_handler::<FolderTile, _>(|tile| {
                                 let m = tile.metrics();
@@ -815,28 +798,14 @@ fn run_ui(
                         let _ = open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
                             p.refresh_folder(updated.clone(), ctx);
                         });
-                        let dpi_scale = f64::from(open.window.dpi().max(96)) / 96.0;
-                        let icon_px = (appearance.icon_size * dpi_scale).round().max(16.0) as u32;
-                        let mut missing = Vec::new();
-                        for item in &added {
-                            if let Some(icon) = icon_cache.try_get_cached(item, icon_px) {
-                                let _ = open.window.with_handler::<FolderPopup, _>(|p| {
-                                    p.set_item_icon(item.id.clone(), icon);
-                                });
-                            } else {
-                                missing.push(item.clone());
-                            }
-                        }
-                        if !missing.is_empty() {
-                            icon_cache.load_missing(
-                                missing,
-                                icon_px,
-                                dispatch_hwnd,
-                                WM_APP_ICON_READY,
-                                Arc::clone(&pending_icons),
-                            );
-                        }
-                        open.window.invalidate();
+                        load_popup_icons(
+                            &open.window,
+                            &added,
+                            &appearance,
+                            &mut icon_cache,
+                            dispatch_hwnd,
+                            &pending_icons,
+                        );
                         if let Some(win) = surface.window() {
                             let _ = win.with_handler::<FolderTile, _>(|tile| {
                                 let m = tile.metrics();
@@ -990,24 +959,16 @@ fn run_ui(
                                                             p.refresh_folder(updated.clone(), ctx);
                                                         },
                                                     );
-                                                let dpi_scale =
-                                                    f64::from(open.window.dpi().max(96)) / 96.0;
-                                                let icon_px = (appearance.icon_size * dpi_scale)
-                                                    .round()
-                                                    .max(16.0)
-                                                    as u32;
-                                                if let Some(updated_item) =
-                                                    updated.items.iter().find(|i| i.id == item.id)
-                                                    && let Some(icon) = icon_cache
-                                                        .try_get_cached(updated_item, icon_px)
-                                                {
-                                                    let _ = open
-                                                        .window
-                                                        .with_handler::<FolderPopup, _>(|p| {
-                                                            p.set_item_icon(item.id.clone(), icon)
-                                                        });
+                                                if let Some(changed) = updated.find_item(&item.id) {
+                                                    load_popup_icons(
+                                                        &open.window,
+                                                        std::slice::from_ref(changed),
+                                                        &appearance,
+                                                        &mut icon_cache,
+                                                        dispatch_hwnd,
+                                                        &pending_icons,
+                                                    );
                                                 }
-                                                open.window.invalidate();
                                             }
                                             log.log_info(&format!(
                                                 "Item '{}' now shows a chosen icon",
@@ -1063,30 +1024,16 @@ fn run_ui(
                                         open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
                                             p.refresh_folder(updated.clone(), ctx);
                                         });
-                                    let dpi_scale = f64::from(open.window.dpi().max(96)) / 96.0;
-                                    let icon_px =
-                                        (appearance.icon_size * dpi_scale).round().max(16.0) as u32;
-                                    if let Some(updated_item) =
-                                        updated.items.iter().find(|i| i.id == item.id)
-                                    {
-                                        if let Some(icon) =
-                                            icon_cache.try_get_cached(updated_item, icon_px)
-                                        {
-                                            let _ =
-                                                open.window.with_handler::<FolderPopup, _>(|p| {
-                                                    p.set_item_icon(item.id.clone(), icon);
-                                                });
-                                        } else {
-                                            icon_cache.load_missing(
-                                                vec![updated_item.clone()],
-                                                icon_px,
-                                                dispatch_hwnd,
-                                                WM_APP_ICON_READY,
-                                                Arc::clone(&pending_icons),
-                                            );
-                                        }
+                                    if let Some(changed) = updated.find_item(&item.id) {
+                                        load_popup_icons(
+                                            &open.window,
+                                            std::slice::from_ref(changed),
+                                            &appearance,
+                                            &mut icon_cache,
+                                            dispatch_hwnd,
+                                            &pending_icons,
+                                        );
                                     }
-                                    open.window.invalidate();
                                 }
                             }
                         }
@@ -1138,10 +1085,7 @@ fn run_ui(
                 };
                 let folder_id = surface.id().to_owned();
                 let count = paths.len();
-                for path in paths {
-                    let item = folder_item_from_path(&path);
-                    let _ = folder_manager.add_item(&folder_id, item);
-                }
+                let added = add_paths_to_folder(&mut folder_manager, &folder_id, &paths);
                 if let Some(updated) = folder_manager.get_folder(&folder_id).cloned() {
                     if let Some(win) = surface.window() {
                         let _ = win.with_handler::<FolderTile, _>(|tile| {
@@ -1156,6 +1100,14 @@ fn run_ui(
                         let _ = open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
                             p.refresh_folder(updated.clone(), ctx);
                         });
+                        load_popup_icons(
+                            &open.window,
+                            &added,
+                            &appearance,
+                            &mut icon_cache,
+                            dispatch_hwnd,
+                            &pending_icons,
+                        );
                     }
                     log.log_info(&format!(
                         "Dropped {count} files into folder '{}'",
@@ -1261,86 +1213,7 @@ fn run_ui(
                         .get_placement(&folder_id)
                         .map(|p| p.home_monitor_key.clone());
                     let monitors_list: Vec<_> = monitor_service.monitors().to_vec();
-                    let has_picture = folder
-                        .custom_icon_path
-                        .as_deref()
-                        .is_some_and(|p| !p.is_empty());
-                    let mut change_icon_items: Vec<GlassMenuItem> = FOLDER_GLYPHS
-                        .iter()
-                        .enumerate()
-                        .map(|(gi, &glyph)| {
-                            let label = if glyph == "Folder" {
-                                "Plain folder"
-                            } else {
-                                glyph
-                            };
-                            GlassMenuItem::checkable(
-                                MENU_CMD_GLYPH_BASE + gi as u32,
-                                label,
-                                !has_picture && folder.glyph == glyph,
-                            )
-                        })
-                        .collect();
-                    change_icon_items.push(GlassMenuItem::Separator);
-                    change_icon_items.push(GlassMenuItem::action(
-                        MENU_CMD_CHOOSE_PICTURE,
-                        "Choose Picture...",
-                    ));
-                    change_icon_items.push(GlassMenuItem::action_enabled(
-                        MENU_CMD_REMOVE_PICTURE,
-                        "Remove Picture",
-                        has_picture,
-                    ));
-                    let monitor_items = monitors_list
-                        .iter()
-                        .enumerate()
-                        .map(|(mi, mon)| {
-                            let checked = current_home
-                                .as_deref()
-                                .is_some_and(|k| k.eq_ignore_ascii_case(&mon.key));
-                            GlassMenuItem::checkable(
-                                MENU_CMD_MOVE_MONITOR_BASE + mi as u32,
-                                &mon.name,
-                                checked,
-                            )
-                        })
-                        .collect();
-                    let size_items = vec![
-                        GlassMenuItem::checkable(
-                            MENU_CMD_SIZE_SMALL,
-                            "Small",
-                            folder.size == FolderSize::Small,
-                        ),
-                        GlassMenuItem::checkable(
-                            MENU_CMD_SIZE_MEDIUM,
-                            "Medium",
-                            folder.size == FolderSize::Medium,
-                        ),
-                        GlassMenuItem::checkable(
-                            MENU_CMD_SIZE_LARGE,
-                            "Large",
-                            folder.size == FolderSize::Large,
-                        ),
-                    ];
-                    let add_file_folder_items = vec![
-                        GlassMenuItem::action(MENU_CMD_ADD_FILES, "Files..."),
-                        GlassMenuItem::action(MENU_CMD_ADD_FOLDERS, "Folder..."),
-                    ];
-                    let menu = vec![
-                        GlassMenuItem::action(MENU_CMD_OPEN, "Open"),
-                        GlassMenuItem::action(MENU_CMD_RENAME, "Rename..."),
-                        GlassMenuItem::submenu("Change Icon", change_icon_items),
-                        GlassMenuItem::action(MENU_CMD_ADD_APPLICATION, "Add Application..."),
-                        GlassMenuItem::submenu("Add File or Folder", add_file_folder_items),
-                        GlassMenuItem::action(MENU_CMD_APPEARANCE, "Appearance..."),
-                        GlassMenuItem::submenu("Size", size_items),
-                        GlassMenuItem::submenu("Move to Monitor", monitor_items),
-                        GlassMenuItem::action(MENU_CMD_DELETE, "Delete Folder"),
-                        GlassMenuItem::Separator,
-                        GlassMenuItem::action(MENU_CMD_SETTINGS, "Settings..."),
-                        GlassMenuItem::action(MENU_CMD_EXIT, "Exit GlassFolders"),
-                    ];
-
+                    let menu = build_tile_menu(&folder, &monitors_list, current_home.as_deref());
                     if let Some(cmd) = show_glass_menu(
                         Some(dispatch_hwnd),
                         sx,
@@ -1415,27 +1288,29 @@ fn run_ui(
                                         let dir = paths.folder_icons_dir();
                                         match edited.custom_icon_path.as_deref() {
                                             Some(src_str) if !src_str.is_empty() => {
-                                                let src = Path::new(src_str);
-                                                let _ = std::fs::create_dir_all(&dir);
-                                                let ext = src
-                                                    .extension()
-                                                    .and_then(|s| s.to_str())
-                                                    .map(|s| format!(".{}", s.to_ascii_lowercase()))
-                                                    .unwrap_or_else(|| ".png".to_owned());
-                                                let stamp = std::time::SystemTime::now()
-                                                    .duration_since(std::time::UNIX_EPOCH)
-                                                    .map(|d| d.as_nanos())
-                                                    .unwrap_or(0);
-                                                let dst =
-                                                    dir.join(format!("{folder_id}-{stamp}{ext}"));
-                                                if std::fs::copy(src, &dst).is_ok()
-                                                    && folder_manager.set_custom_icon(
-                                                        &folder_id,
-                                                        Some(dst.to_string_lossy().as_ref()),
-                                                    )
-                                                    && let Some(prev) = old_pic.as_deref()
-                                                {
-                                                    ItemIconFiles::delete_copy(Some(prev), &dir);
+                                                match folder_picture::store(
+                                                    Path::new(src_str),
+                                                    &folder_id,
+                                                    &dir,
+                                                ) {
+                                                    Ok(copy) => {
+                                                        if folder_manager.set_custom_icon(
+                                                            &folder_id,
+                                                            Some(copy.to_string_lossy().as_ref()),
+                                                        ) && let Some(prev) = old_pic.as_deref()
+                                                        {
+                                                            ItemIconFiles::delete_copy(
+                                                                Some(prev),
+                                                                &dir,
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(reason) => folder_picture::report_rejected(
+                                                        tile_hwnd,
+                                                        &appearance_service,
+                                                        Some(&log),
+                                                        &reason,
+                                                    ),
                                                 }
                                             }
                                             _ => {
@@ -1543,18 +1418,11 @@ fn run_ui(
                                 );
                             }
                             MENU_CMD_DELETE => {
-                                let msg = format!(
-                                    "Remove \"{}\" from GlassFolders?\n\nYour files and applications are not deleted.",
-                                    folder.name
-                                );
+                                let msg = delete_folder_message(&folder.name);
                                 let answer = GlassMessageBox::show(
                                     tile_hwnd,
                                     &appearance_service,
-                                    &GlassMessageBoxOptions::new("Delete folder", &msg)
-                                        .with_buttons(GlassMessageButtons::YesNo)
-                                        .with_kind(GlassMessageKind::Warning)
-                                        .with_labels("Delete", "Cancel")
-                                        .with_danger_yes(true),
+                                    &delete_folder_question(&msg),
                                 );
                                 if answer == GlassMessageResult::Yes {
                                     if active_popup
@@ -1591,46 +1459,45 @@ fn run_ui(
                                     None,
                                     &choose_folder_picture_options(&folder.name),
                                 ) && let Some(src) = picked.first()
-                                    && max_frame_dimension(src).is_ok()
                                 {
                                     let dir = paths.folder_icons_dir();
-                                    let _ = std::fs::create_dir_all(&dir);
-                                    let ext = src
-                                        .extension()
-                                        .and_then(|s| s.to_str())
-                                        .map(|s| format!(".{}", s.to_ascii_lowercase()))
-                                        .unwrap_or_else(|| ".png".to_owned());
-                                    let stamp = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_nanos())
-                                        .unwrap_or(0);
-                                    let dst = dir.join(format!("{folder_id}-{stamp}{ext}"));
-                                    if std::fs::copy(src, &dst).is_ok() {
-                                        let old = folder.custom_icon_path.clone();
-                                        if folder_manager.set_custom_icon(
-                                            &folder_id,
-                                            Some(dst.to_string_lossy().as_ref()),
-                                        ) && let Some(updated) =
-                                            folder_manager.get_folder(&folder_id)
-                                        {
-                                            if let Some(old_path) = old {
-                                                ItemIconFiles::delete_copy(Some(&old_path), &dir);
-                                            }
-                                            if let Some(win) = tile_surfaces
-                                                .get(index)
-                                                .and_then(DesktopSurface::window)
+                                    let old = folder.custom_icon_path.clone();
+                                    match folder_picture::store(src, &folder_id, &dir) {
+                                        Ok(copy) => {
+                                            if folder_manager.set_custom_icon(
+                                                &folder_id,
+                                                Some(copy.to_string_lossy().as_ref()),
+                                            ) && let Some(updated) =
+                                                folder_manager.get_folder(&folder_id)
                                             {
-                                                let _ = win.with_handler::<FolderTile, _>(|t| {
-                                                    let m = t.metrics();
-                                                    t.apply(updated, m, settings.show_item_count);
-                                                });
-                                                win.invalidate();
+                                                ItemIconFiles::delete_copy(old.as_deref(), &dir);
+                                                if let Some(win) = tile_surfaces
+                                                    .get(index)
+                                                    .and_then(DesktopSurface::window)
+                                                {
+                                                    let _ =
+                                                        win.with_handler::<FolderTile, _>(|t| {
+                                                            let m = t.metrics();
+                                                            t.apply(
+                                                                updated,
+                                                                m,
+                                                                settings.show_item_count,
+                                                            );
+                                                        });
+                                                    win.invalidate();
+                                                }
+                                                log.log_info(&format!(
+                                                    "Folder '{}' now shows a picture",
+                                                    updated.name
+                                                ));
                                             }
-                                            log.log_info(&format!(
-                                                "Folder '{}' now shows a picture",
-                                                updated.name
-                                            ));
                                         }
+                                        Err(reason) => folder_picture::report_rejected(
+                                            None,
+                                            &appearance_service,
+                                            Some(&log),
+                                            &reason,
+                                        ),
                                     }
                                 }
                             }
@@ -1720,36 +1587,14 @@ fn run_ui(
                                             let _ = open.window.with_handler_ctx::<FolderPopup, _>(
                                                 |p, ctx| p.refresh_folder(updated.clone(), ctx),
                                             );
-                                            let dpi_scale =
-                                                f64::from(open.window.dpi().max(96)) / 96.0;
-                                            let icon_px = (appearance.icon_size * dpi_scale)
-                                                .round()
-                                                .max(16.0)
-                                                as u32;
-                                            let mut missing = Vec::new();
-                                            for item in &added {
-                                                if let Some(icon) =
-                                                    icon_cache.try_get_cached(item, icon_px)
-                                                {
-                                                    let _ = open
-                                                        .window
-                                                        .with_handler::<FolderPopup, _>(|p| {
-                                                            p.set_item_icon(item.id.clone(), icon)
-                                                        });
-                                                } else {
-                                                    missing.push(item.clone());
-                                                }
-                                            }
-                                            if !missing.is_empty() {
-                                                icon_cache.load_missing(
-                                                    missing,
-                                                    icon_px,
-                                                    dispatch_hwnd,
-                                                    WM_APP_ICON_READY,
-                                                    Arc::clone(&pending_icons),
-                                                );
-                                            }
-                                            open.window.invalidate();
+                                            load_popup_icons(
+                                                &open.window,
+                                                &added,
+                                                &appearance,
+                                                &mut icon_cache,
+                                                dispatch_hwnd,
+                                                &pending_icons,
+                                            );
                                         }
                                         log.log_info(&format!(
                                             "Added {} items to '{}'",
@@ -1818,12 +1663,7 @@ fn run_ui(
                                 }
                             }
                             MENU_CMD_EXIT => {
-                                let _ = post_message(
-                                    dispatch_hwnd,
-                                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
+                                let _ = post_message(dispatch_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                             }
                             other if other >= MENU_CMD_MOVE_MONITOR_BASE => {
                                 let mon_idx = (other - MENU_CMD_MOVE_MONITOR_BASE) as usize;
@@ -1867,6 +1707,7 @@ fn run_ui(
                             }
                             _ => {}
                         }
+                        sync_settings_folders(active_settings.as_ref(), &folder_manager);
                     }
                 }
             }
@@ -1961,67 +1802,16 @@ fn run_ui(
                             None,
                             folder_manager.folders().len(),
                         ) {
-                            let created = folder_manager.create_folder(
-                                &res.name,
-                                Some(&res.color_a),
-                                Some(&res.color_b),
-                                &res.glyph,
-                                0,
-                                0,
+                            create_folder_from_editor(
+                                &mut folder_manager,
+                                &res,
+                                paths,
+                                owner,
+                                &appearance_service,
+                                &log,
                             );
-                            let _ = folder_manager.set_folder_size(&created.id, res.size);
-                            let _ = folder_manager.set_folder_style(&created.id, res.style);
-                            if let Some(src_str) = res.custom_icon_path.as_deref()
-                                && !src_str.is_empty()
-                            {
-                                let src = Path::new(src_str);
-                                let dir = paths.folder_icons_dir();
-                                let _ = std::fs::create_dir_all(&dir);
-                                let ext = src
-                                    .extension()
-                                    .and_then(|s| s.to_str())
-                                    .map(|s| format!(".{}", s.to_ascii_lowercase()))
-                                    .unwrap_or_else(|| ".png".to_owned());
-                                let stamp = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_nanos())
-                                    .unwrap_or(0);
-                                let dst = dir.join(format!("{}-{stamp}{ext}", created.id));
-                                if std::fs::copy(src, &dst).is_ok() {
-                                    let _ = folder_manager.set_custom_icon(
-                                        &created.id,
-                                        Some(dst.to_string_lossy().as_ref()),
-                                    );
-                                }
-                            }
-                            if let Some(updated) = folder_manager.get_folder(&created.id).cloned() {
-                                add_single_desktop_tile(
-                                    host.as_mut(),
-                                    &updated,
-                                    &settings,
-                                    &mut folder_manager,
-                                    &mut tile_layout,
-                                    &layout_store,
-                                    &monitor_service,
-                                    &mut displacement,
-                                    &mut wallpaper_service,
-                                    &mut tile_surfaces,
-                                    &mut drop_registrations,
-                                    &mut cell_dip,
-                                    dispatch_hwnd,
-                                    TileEventQueues {
-                                        pending_drops: Arc::clone(&pending_drops),
-                                        pending_drag_move: Arc::clone(&pending_drag_move),
-                                        pending_drag_end: Arc::clone(&pending_drag_end),
-                                        pending_context_menu: Arc::clone(&pending_context_menu),
-                                    },
-                                    &log,
-                                );
-                            }
-                            if let Some(w) = active_settings.as_ref() {
-                                let list = folder_manager.folders().to_vec();
-                                w.sync_model(|m| m.folders = list);
-                            }
+                            create_missing_tiles!();
+                            sync_settings_folders(active_settings.as_ref(), &folder_manager);
                         }
                     }
                     SettingsEvent::RecoverNow => {
@@ -2145,6 +1935,11 @@ fn run_ui(
                                         ) {
                                             Ok(()) => {
                                                 settings = config.load_settings();
+                                                log.set_current_log_level(
+                                                    DiagnosticService::level_for(Some(
+                                                        &settings.log_level,
+                                                    )),
+                                                );
                                                 grid = PopupGrid::from_settings(&settings);
                                                 appearance =
                                                     GlassAppearance::from_settings(&settings);
@@ -2157,40 +1952,15 @@ fn run_ui(
                                                     s.dispose();
                                                 }
                                                 displacement = MonitorDisplacementManager::new();
-                                                let vis = select_visible_folders(&folder_manager);
-                                                let (new_s, new_d, new_cell) = create_desktop_tiles(
-                                                    host.as_mut(),
-                                                    &vis,
-                                                    &settings,
-                                                    &mut folder_manager,
-                                                    &mut tile_layout,
-                                                    &layout_store,
-                                                    &monitor_service,
-                                                    &mut displacement,
-                                                    dispatch_hwnd,
-                                                    TileEventQueues {
-                                                        pending_drops: Arc::clone(&pending_drops),
-                                                        pending_drag_move: Arc::clone(
-                                                            &pending_drag_move,
-                                                        ),
-                                                        pending_drag_end: Arc::clone(
-                                                            &pending_drag_end,
-                                                        ),
-                                                        pending_context_menu: Arc::clone(
-                                                            &pending_context_menu,
-                                                        ),
-                                                    },
-                                                    &log,
-                                                );
-                                                tile_surfaces = new_s;
-                                                drop_registrations = new_d;
-                                                cell_dip = new_cell;
-                                                refresh_all_tile_backdrops(
-                                                    &mut wallpaper_service,
-                                                    &tile_surfaces,
-                                                    monitor_service.primary_monitor().dpi_scale,
-                                                );
+                                                tile_surfaces.clear();
+                                                active_settle = None;
+                                                create_missing_tiles!();
                                                 if let Some(w) = active_settings.as_ref() {
+                                                    w.apply_appearance(
+                                                        appearance_service.glass(),
+                                                        appearance_service.is_light(),
+                                                        appearance_service.is_glass_allowed(),
+                                                    );
                                                     let s_copy = settings.clone();
                                                     let f_copy = folder_manager.folders().to_vec();
                                                     w.sync_model(|m| {
@@ -2265,6 +2035,9 @@ fn run_ui(
                             let _ = config.save_settings(&fresh);
                             folder_manager.reload();
                             settings = fresh;
+                            log.set_current_log_level(DiagnosticService::level_for(Some(
+                                &settings.log_level,
+                            )));
                             grid = PopupGrid::from_settings(&settings);
                             appearance = GlassAppearance::from_settings(&settings);
                             appearance_service.apply(&settings);
@@ -2277,33 +2050,9 @@ fn run_ui(
                             tile_layout = TileLayout::default();
                             let _ = layout_store.save(&tile_layout);
                             displacement = MonitorDisplacementManager::new();
-                            let vis = select_visible_folders(&folder_manager);
-                            let (new_s, new_d, new_cell) = create_desktop_tiles(
-                                host.as_mut(),
-                                &vis,
-                                &settings,
-                                &mut folder_manager,
-                                &mut tile_layout,
-                                &layout_store,
-                                &monitor_service,
-                                &mut displacement,
-                                dispatch_hwnd,
-                                TileEventQueues {
-                                    pending_drops: Arc::clone(&pending_drops),
-                                    pending_drag_move: Arc::clone(&pending_drag_move),
-                                    pending_drag_end: Arc::clone(&pending_drag_end),
-                                    pending_context_menu: Arc::clone(&pending_context_menu),
-                                },
-                                &log,
-                            );
-                            tile_surfaces = new_s;
-                            drop_registrations = new_d;
-                            cell_dip = new_cell;
-                            refresh_all_tile_backdrops(
-                                &mut wallpaper_service,
-                                &tile_surfaces,
-                                monitor_service.primary_monitor().dpi_scale,
-                            );
+                            tile_surfaces.clear();
+                            active_settle = None;
+                            create_missing_tiles!();
                             if let Some(w) = active_settings.as_ref() {
                                 w.apply_appearance(
                                     appearance_service.glass(),
@@ -2377,72 +2126,16 @@ fn run_ui(
                                 None,
                                 folder_manager.folders().len(),
                             ) {
-                                let created = folder_manager.create_folder(
-                                    &res.name,
-                                    Some(&res.color_a),
-                                    Some(&res.color_b),
-                                    &res.glyph,
-                                    0,
-                                    0,
+                                create_folder_from_editor(
+                                    &mut folder_manager,
+                                    &res,
+                                    paths,
+                                    None,
+                                    &appearance_service,
+                                    &log,
                                 );
-                                let _ = folder_manager.set_folder_size(&created.id, res.size);
-                                let _ = folder_manager.set_folder_style(&created.id, res.style);
-                                if let Some(src_str) = res.custom_icon_path.as_deref()
-                                    && !src_str.is_empty()
-                                {
-                                    let src = Path::new(src_str);
-                                    let dir = paths.folder_icons_dir();
-                                    let _ = std::fs::create_dir_all(&dir);
-                                    let ext = src
-                                        .extension()
-                                        .and_then(|s| s.to_str())
-                                        .map(|s| format!(".{}", s.to_ascii_lowercase()))
-                                        .unwrap_or_else(|| ".png".to_owned());
-                                    let stamp = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_nanos())
-                                        .unwrap_or(0);
-                                    let dst = dir.join(format!("{}-{stamp}{ext}", created.id));
-                                    if std::fs::copy(src, &dst).is_ok() {
-                                        let _ = folder_manager.set_custom_icon(
-                                            &created.id,
-                                            Some(dst.to_string_lossy().as_ref()),
-                                        );
-                                    }
-                                }
-                                if let Some(updated) =
-                                    folder_manager.get_folder(&created.id).cloned()
-                                {
-                                    add_single_desktop_tile(
-                                        host.as_mut(),
-                                        &updated,
-                                        &settings,
-                                        &mut folder_manager,
-                                        &mut tile_layout,
-                                        &layout_store,
-                                        &monitor_service,
-                                        &mut displacement,
-                                        &mut wallpaper_service,
-                                        &mut tile_surfaces,
-                                        &mut drop_registrations,
-                                        &mut cell_dip,
-                                        dispatch_hwnd,
-                                        TileEventQueues {
-                                            pending_drops: Arc::clone(&pending_drops),
-                                            pending_drag_move: Arc::clone(&pending_drag_move),
-                                            pending_drag_end: Arc::clone(&pending_drag_end),
-                                            pending_context_menu: Arc::clone(&pending_context_menu),
-                                        },
-                                        &log,
-                                    );
-                                    if folders_hidden || is_paused {
-                                        set_all_tiles_visible(&tile_surfaces, false);
-                                    }
-                                }
-                                if let Some(w) = active_settings.as_ref() {
-                                    let list = folder_manager.folders().to_vec();
-                                    w.sync_model(|m| m.folders = list);
-                                }
+                                create_missing_tiles!();
+                                sync_settings_folders(active_settings.as_ref(), &folder_manager);
                             }
                         }
                         TRAY_CMD_TOGGLE_HIDE => {
@@ -2497,12 +2190,7 @@ fn run_ui(
                             );
                         }
                         TRAY_CMD_EXIT => {
-                            let _ = post_message(
-                                dispatch_hwnd,
-                                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                            let _ = post_message(dispatch_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
                         _ => {}
                     }
@@ -2524,15 +2212,6 @@ fn run_ui(
                 }
             }
         }
-        WM_APP_IPC_EXIT => {
-            log.log_info("Received external exit signal; shutting down cleanly");
-            let _ = post_message(
-                dispatch_hwnd,
-                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
         WM_APP_UPDATE_RESULT => {
             let owner = active_settings.as_ref().map(SettingsWindow::hwnd);
             update_controller.handle_result(
@@ -2540,8 +2219,18 @@ fn run_ui(
                 &appearance_service,
                 paths.is_portable(),
                 &paths.updates_dir(),
+                (dispatch_hwnd, WM_APP_UPDATE_RESULT),
                 &log,
             );
+        }
+        // Also arrives when the app itself removes a tile; then nothing is missing.
+        WM_APP_TILE_LOST => {
+            // A recovery that is already running, or gave up, is not restarted.
+            if recovery.state() == RecoveryState::Healthy
+                && !tiles_are_present(&tile_surfaces, &visible_folder_ids(&folder_manager))
+            {
+                recovery.verify_or_recover(|| false);
+            }
         }
         WM_APP_SHELL_LOST => {
             if let Some(old) = active_popup.take() {
@@ -2556,12 +2245,26 @@ fn run_ui(
             recovery.notify_shell_ready();
         }
         WM_APP_SYSTEM_RESUMED => {
-            recovery.notify_system_resume(|| verify_all_surfaces(host.as_ref(), &tile_surfaces));
+            recovery.notify_system_resume(|| {
+                verify_all_surfaces(
+                    host.as_ref(),
+                    &tile_surfaces,
+                    &visible_folder_ids(&folder_manager),
+                    tiles_should_be_visible(folders_hidden, is_paused),
+                )
+            });
         }
         WM_APP_DISPLAY_CHANGED => {
             monitor_service.notify_display_changed();
             schedule_backdrop_refresh(dispatch_hwnd);
-            recovery.verify_or_recover(|| verify_all_surfaces(host.as_ref(), &tile_surfaces));
+            recovery.verify_or_recover(|| {
+                verify_all_surfaces(
+                    host.as_ref(),
+                    &tile_surfaces,
+                    &visible_folder_ids(&folder_manager),
+                    tiles_should_be_visible(folders_hidden, is_paused),
+                )
+            });
         }
         WM_APP_SETTING_CHANGED => {
             appearance_service.apply(&settings);
@@ -2576,7 +2279,18 @@ fn run_ui(
             schedule_backdrop_refresh(dispatch_hwnd);
         }
         WM_TIMER if wparam.0 == RECOVERY_TIMER_ID => {
-            recovery.on_timer_desktop(host.as_mut(), &tile_surfaces, shell_watcher.as_mut(), &log);
+            create_missing_tiles!();
+            recovery.on_timer_desktop(
+                host.as_mut(),
+                &tile_surfaces,
+                &visible_folder_ids(&folder_manager),
+                shell_watcher.as_mut(),
+                &log,
+            );
+            // Reattaching shows the tiles, so hide them again if they should be.
+            if !tiles_should_be_visible(folders_hidden, is_paused) {
+                set_all_tiles_visible(&tile_surfaces, false);
+            }
         }
         WM_TIMER
             if wparam.0 == MONITOR_DEBOUNCE_TIMER_ID
@@ -2672,37 +2386,37 @@ struct TileEventQueues {
     pending_context_menu: PendingTilePoint,
 }
 
-/// Hosts all visible folders on the desktop layer using saved layout positions
-/// (migrating v1 → v2 once), restored backup positions, or free desktop grid
-/// cells avoiding desktop icons and other folders.
+/// Hosts a tile on the desktop layer for every visible folder that has no
+/// live one: all of them at startup, a new folder, and any whose window was
+/// lost. Saved layout positions are used first (migrating v1 → v2 once), then
+/// restored backup positions, then free desktop grid cells avoiding desktop
+/// icons and other folders. A lost tile is replaced at its old index.
 #[allow(clippy::too_many_arguments)]
-fn create_desktop_tiles(
+fn create_missing_tiles(
     host: &mut dyn DesktopHost,
-    folders: &[FolderDef],
     settings: &AppSettings,
     folder_manager: &mut FolderManager,
     tile_layout: &mut TileLayout,
     layout_store: &TileLayoutStore,
     monitor_service: &MonitorService,
     displacement: &mut MonitorDisplacementManager,
+    wallpaper_service: &mut WallpaperService,
+    surfaces: &mut Vec<DesktopSurface>,
+    drop_regs: &mut Vec<Option<FileDropRegistration>>,
+    cell_dip: &mut (f64, f64),
+    visible: bool,
     dispatch_hwnd: HWND,
-    queues: TileEventQueues,
+    queues: &TileEventQueues,
     log: &DiagnosticService,
-) -> (
-    Vec<DesktopSurface>,
-    Vec<Option<FileDropRegistration>>,
-    (f64, f64),
 ) {
-    if !host.refresh_desktop() {
-        log.log_warn(
-            "Desktop shell is not available; running without desktop folder tiles",
-            None,
-        );
-        return (
-            Vec::new(),
-            Vec::new(),
-            (FALLBACK_CELL_WIDTH_DIP, FALLBACK_CELL_HEIGHT_DIP),
-        );
+    let missing: Vec<FolderDef> = folder_manager
+        .folders()
+        .iter()
+        .filter(|f| f.is_visible && !has_live_tile(surfaces, &f.id))
+        .cloned()
+        .collect();
+    if missing.is_empty() || !host.refresh_desktop() {
+        return;
     }
 
     let primary = monitor_service.primary_monitor();
@@ -2720,6 +2434,7 @@ fn create_desktop_tiles(
     };
     let (cell_width_dip, cell_height_dip, desktop_grid, icon_cells) =
         read_desktop_grid(work_area, scale, log);
+    *cell_dip = (cell_width_dip, cell_height_dip);
     migrate_layout_to_v2(
         tile_layout,
         folder_manager,
@@ -2730,34 +2445,29 @@ fn create_desktop_tiles(
         log,
     );
 
-    let mut surfaces = Vec::with_capacity(folders.len());
-    let mut drop_regs = Vec::with_capacity(folders.len());
+    // Already-positioned folders go first so unplaced ones avoid them, matching
+    // `PocController.CreateAllTiles`.
+    let mut order: Vec<(&FolderDef, Option<(i32, i32)>)> = missing
+        .iter()
+        .map(|folder| {
+            let restored = has_restored_position(folder).then_some((folder.x, folder.y));
+            let saved = tile_layout.find(&folder.id).map(|p| (p.x, p.y));
+            (folder, saved.or(restored))
+        })
+        .collect();
+    order.sort_by_key(|(_, position)| position.is_none());
 
-    // Split into already-positioned folders (placed first so unplaced ones avoid them)
-    // and unplaced folders (placed into free grid cells), matching `PocController.CreateAllTiles`.
-    let mut placed_order: Vec<(&FolderDef, Option<(i32, i32)>)> = Vec::with_capacity(folders.len());
-    let mut unplaced: Vec<&FolderDef> = Vec::new();
-    for folder in folders {
-        if let Some(saved) = tile_layout.find(&folder.id) {
-            placed_order.push((folder, Some((saved.x, saved.y))));
-        } else if has_restored_position(folder) {
-            placed_order.push((folder, Some((folder.x, folder.y))));
-        } else {
-            unplaced.push(folder);
-        }
-    }
-    for folder in unplaced {
-        placed_order.push((folder, None));
-    }
-
-    for (folder, saved_pos) in placed_order {
-        let surface_index = surfaces.len();
+    for (folder, saved_pos) in order {
+        let surface_index = surfaces
+            .iter()
+            .position(|s| s.id() == folder.id)
+            .unwrap_or(surfaces.len());
         let metrics =
             FolderTileMetrics::for_folder_size(folder.size, cell_width_dip, cell_height_dip);
         let (x, y) = if let Some(pos) = saved_pos {
             pos
         } else {
-            let obstacles = collect_obstacles(&icon_cells, &surfaces, scale, None);
+            let obstacles = collect_obstacles(&icon_cells, surfaces, scale, None);
             let spot = find_free_spot(&folder.name, metrics, scale, &desktop_grid, &obstacles, log);
             save_position(
                 tile_layout,
@@ -2823,6 +2533,9 @@ fn create_desktop_tiles(
                     WPARAM(surface_index),
                     LPARAM(0),
                 );
+            })
+            .with_on_lost(move || {
+                let _ = post_message(dispatch_hwnd, WM_APP_TILE_LOST, WPARAM(0), LPARAM(0));
             });
         let size_dips = tile.window_size_dips();
         let (tile_w, tile_h) = window_px(metrics, scale);
@@ -2886,7 +2599,6 @@ fn create_desktop_tiles(
                         ),
                     }
                 }
-                drop_regs.push(drop_reg);
                 log.log_info(&format!(
                     "Created desktop folder tile '{}' (id={}, host={}, pos=({}, {}))",
                     folder.name,
@@ -2895,7 +2607,17 @@ fn create_desktop_tiles(
                     px,
                     py
                 ));
-                surfaces.push(surface);
+                refresh_tile_backdrop(wallpaper_service, &surface, scale);
+                if !visible && let Some(window) = surface.window() {
+                    window.hide();
+                }
+                if surface_index < surfaces.len() {
+                    drop_regs[surface_index] = drop_reg;
+                    surfaces[surface_index] = surface;
+                } else {
+                    drop_regs.push(drop_reg);
+                    surfaces.push(surface);
+                }
             }
             Err(error) => {
                 log.log_error(
@@ -2905,164 +2627,84 @@ fn create_desktop_tiles(
             }
         }
     }
-    (surfaces, drop_regs, (cell_width_dip, cell_height_dip))
 }
 
-/// Creates and hosts one newly added desktop folder tile on a free desktop
-/// grid cell, appending it to `surfaces` and `drop_regs`.
-#[allow(clippy::too_many_arguments)]
-fn add_single_desktop_tile(
-    host: &mut dyn DesktopHost,
-    folder: &FolderDef,
-    settings: &AppSettings,
+/// The folders that should have a tile on the desktop.
+fn visible_folder_ids(manager: &FolderManager) -> Vec<String> {
+    let visible = manager.folders().iter().filter(|f| f.is_visible);
+    visible.map(|f| f.id.clone()).collect()
+}
+
+/// Creates the folder described in the editor dialog. Its picture is skipped,
+/// with a message, when it can't be used.
+fn create_folder_from_editor(
     folder_manager: &mut FolderManager,
-    tile_layout: &mut TileLayout,
-    layout_store: &TileLayoutStore,
-    monitor_service: &MonitorService,
-    displacement: &mut MonitorDisplacementManager,
-    wallpaper_service: &mut WallpaperService,
-    surfaces: &mut Vec<DesktopSurface>,
-    drop_regs: &mut Vec<Option<FileDropRegistration>>,
-    cell_dip: &mut (f64, f64),
-    dispatch_hwnd: HWND,
-    queues: TileEventQueues,
+    edited: &FolderDef,
+    paths: &AppPaths,
+    owner: Option<HWND>,
+    appearance: &AppearanceService,
     log: &DiagnosticService,
 ) {
-    if host.desktop().is_none() && !host.refresh_desktop() {
-        return;
-    }
-    let primary = monitor_service.primary_monitor();
-    let monitors = monitor_service.monitors();
-    let work_area = if primary.work_area.width > 0 && primary.work_area.height > 0 {
-        primary.work_area
-    } else {
-        let rc = primary_work_area();
-        RectInt::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
-    };
-    let scale = if primary.dpi_scale > 0.0 {
-        primary.dpi_scale
-    } else {
-        1.0
-    };
-    let (cw, ch, desktop_grid, icon_cells) = read_desktop_grid(work_area, scale, log);
-    *cell_dip = (cw, ch);
-    let metrics = FolderTileMetrics::for_folder_size(folder.size, cw, ch);
-    let obstacles = collect_obstacles(&icon_cells, surfaces, scale, None);
-    let (x, y) = find_free_spot(&folder.name, metrics, scale, &desktop_grid, &obstacles, log);
-    save_position(tile_layout, layout_store, folder_manager, &folder.id, x, y);
-
-    let surface_index = surfaces.len();
-    let click_hwnd = dispatch_hwnd;
-    let move_hwnd = dispatch_hwnd;
-    let end_hwnd = dispatch_hwnd;
-    let menu_hwnd = dispatch_hwnd;
-    let move_q = Arc::clone(&queues.pending_drag_move);
-    let end_q = Arc::clone(&queues.pending_drag_end);
-    let menu_q = Arc::clone(&queues.pending_context_menu);
-
-    let tile = FolderTile::new(folder, metrics)
-        .with_show_item_count(settings.show_item_count)
-        .with_animations(settings.animation.clone())
-        .with_on_click(move || {
-            let _ = post_message(
-                click_hwnd,
-                WM_APP_TILE_CLICKED,
-                WPARAM(surface_index),
-                LPARAM(0),
-            );
-        })
-        .with_on_drag(
-            move |nx, ny| {
-                if let Ok(mut g) = move_q.lock() {
-                    *g = Some((surface_index, nx, ny));
-                }
-                let _ = post_message(
-                    move_hwnd,
-                    WM_APP_TILE_DRAG_MOVE,
-                    WPARAM(surface_index),
-                    LPARAM(0),
-                );
-            },
-            move |nx, ny| {
-                if let Ok(mut g) = end_q.lock() {
-                    *g = Some((surface_index, nx, ny));
-                }
-                let _ = post_message(
-                    end_hwnd,
-                    WM_APP_TILE_DRAG_END,
-                    WPARAM(surface_index),
-                    LPARAM(0),
-                );
-            },
-        )
-        .with_on_context_menu(move |sx, sy| {
-            if let Ok(mut g) = menu_q.lock() {
-                *g = Some((surface_index, sx, sy));
-            }
-            let _ = post_message(
-                menu_hwnd,
-                WM_APP_TILE_CONTEXT_MENU,
-                WPARAM(surface_index),
-                LPARAM(0),
-            );
-        });
-    let size_dips = tile.window_size_dips();
-    let (tile_w, tile_h) = window_px(metrics, scale);
-    let placement = register_folder_placement(
-        displacement,
-        &folder.id,
-        x,
-        y,
-        (tile_w, tile_h),
-        monitors,
-        &primary,
+    let created = folder_manager.create_folder(
+        &edited.name,
+        Some(&edited.color_a),
+        Some(&edited.color_b),
+        &edited.glyph,
+        0,
+        0,
     );
-    let px = placement.absolute_x;
-    let py = placement.absolute_y;
-    if let Ok(surface) = host.create_surface(&folder.id, Box::new(tile), px, py, size_dips) {
-        let mut drop_reg = None;
-        if let Some(hwnd) = surface.hwnd() {
-            let drop_hwnd_raw = dispatch_hwnd.0 as usize;
-            let drop_queue = Arc::clone(&queues.pending_drops);
-            if let Ok(reg) = register_file_drop(hwnd, move |event| {
-                let target_hwnd = HWND(drop_hwnd_raw as *mut core::ffi::c_void);
-                match event {
-                    FileDropEvent::DragEnter => {
-                        let _ = post_message(
-                            target_hwnd,
-                            WM_APP_TILE_DROP_ENTER,
-                            WPARAM(surface_index),
-                            LPARAM(0),
-                        );
-                    }
-                    FileDropEvent::DragLeave => {
-                        let _ = post_message(
-                            target_hwnd,
-                            WM_APP_TILE_DROP_LEAVE,
-                            WPARAM(surface_index),
-                            LPARAM(0),
-                        );
-                    }
-                    FileDropEvent::DropFiles(paths) => {
-                        if let Ok(mut guard) = drop_queue.lock() {
-                            guard.push((surface_index, paths));
-                        }
-                        let _ = post_message(
-                            target_hwnd,
-                            WM_APP_TILE_FILES_DROPPED,
-                            WPARAM(surface_index),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            }) {
-                drop_reg = Some(reg);
+    let _ = folder_manager.set_folder_size(&created.id, edited.size);
+    let _ = folder_manager.set_folder_style(&created.id, edited.style);
+    if let Some(picture) = edited.custom_icon_path.as_deref().filter(|p| !p.is_empty()) {
+        match folder_picture::store(Path::new(picture), &created.id, &paths.folder_icons_dir()) {
+            Ok(copy) => {
+                let copy = copy.to_string_lossy();
+                let _ = folder_manager.set_custom_icon(&created.id, Some(copy.as_ref()));
             }
+            Err(reason) => folder_picture::report_rejected(owner, appearance, Some(log), &reason),
         }
-        refresh_tile_backdrop(wallpaper_service, &surface, scale);
-        drop_regs.push(drop_reg);
-        surfaces.push(surface);
     }
+}
+
+/// Shows the current folders in an open Settings window.
+fn sync_settings_folders(window: Option<&SettingsWindow>, manager: &FolderManager) {
+    if let Some(window) = window {
+        let folders = manager.folders().to_vec();
+        window.sync_model(|model| model.folders = folders);
+    }
+}
+
+/// Gives `popup` the icons of `items`: cached ones now, the others from a
+/// worker thread through [`WM_APP_ICON_READY`].
+fn load_popup_icons(
+    popup: &LayeredWindow,
+    items: &[FolderItem],
+    appearance: &GlassAppearance,
+    icon_cache: &mut IconCacheService,
+    dispatch_hwnd: HWND,
+    pending_icons: &Arc<Mutex<Vec<LoadedItemIcon>>>,
+) {
+    let dpi_scale = f64::from(popup.dpi().max(96)) / 96.0;
+    let icon_px = (appearance.icon_size * dpi_scale).round().max(16.0) as u32;
+    let mut missing = Vec::new();
+    for item in items {
+        if let Some(icon) = icon_cache.try_get_cached(item, icon_px) {
+            let _ =
+                popup.with_handler::<FolderPopup, _>(|p| p.set_item_icon(item.id.clone(), icon));
+        } else {
+            missing.push(item.clone());
+        }
+    }
+    if !missing.is_empty() {
+        icon_cache.load_missing(
+            missing,
+            icon_px,
+            dispatch_hwnd,
+            WM_APP_ICON_READY,
+            Arc::clone(pending_icons),
+        );
+    }
+    popup.invalidate();
 }
 
 fn set_tile_open(surfaces: &[DesktopSurface], index: usize, open: bool) {
@@ -3246,19 +2888,6 @@ fn read_desktop_grid(
     let cell_height_dip = f64::from(cell_h) / scale;
     let grid = DesktopGrid::create(work_area, cell_w, cell_h, &icon_cells);
     (cell_width_dip, cell_height_dip, grid, icon_cells)
-}
-
-fn select_visible_folders(manager: &FolderManager) -> Vec<FolderDef> {
-    let visible: Vec<FolderDef> = manager
-        .folders()
-        .iter()
-        .filter(|f| f.is_visible)
-        .cloned()
-        .collect();
-    if !visible.is_empty() {
-        return visible;
-    }
-    ConfigurationManager::create_default_folders().folders
 }
 
 #[cfg(test)]

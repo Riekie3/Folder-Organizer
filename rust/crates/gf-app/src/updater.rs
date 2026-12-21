@@ -192,6 +192,8 @@ pub struct UpdateController {
     busy: bool,
     offered: Option<Version>,
     pending: Arc<Mutex<Option<PendingUpdateCheck>>>,
+    /// Where the verified installer is, or why there is none.
+    downloaded: Arc<Mutex<Option<Result<PathBuf, String>>>>,
 }
 
 impl UpdateController {
@@ -200,6 +202,7 @@ impl UpdateController {
             busy: false,
             offered: None,
             pending: Arc::new(Mutex::new(None)),
+            downloaded: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -226,17 +229,80 @@ impl UpdateController {
             });
     }
 
-    /// Consumes a completed check result and presents the appropriate dialog
-    /// on the UI thread.
+    /// Downloads and verifies the installer of `release` on a background
+    /// thread, so the app keeps working meanwhile, and posts `notify` when done.
+    fn start_download(
+        &mut self,
+        client: impl UpdateClient + 'static,
+        release: ReleaseInfo,
+        updates_dir: PathBuf,
+        allow_download: bool,
+        notify: (HWND, u32),
+    ) {
+        self.busy = true;
+        let downloaded = Arc::clone(&self.downloaded);
+        let (hwnd_raw, notify_msg) = (notify.0.0 as usize, notify.1);
+        let started = thread::Builder::new()
+            .name("gf-update-download".to_owned())
+            .spawn(move || {
+                let result = download_and_verify(&client, &release, &updates_dir, allow_download);
+                if let Ok(mut slot) = downloaded.lock() {
+                    *slot = Some(result);
+                }
+                let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                let _ = post_message(target, notify_msg, WPARAM(0), LPARAM(0));
+            });
+        if started.is_err() {
+            self.busy = false;
+        }
+    }
+
+    /// Runs the downloaded installer, or says why it could not be used.
+    fn finish_download(
+        result: Result<PathBuf, String>,
+        owner: Option<HWND>,
+        appearance: &AppearanceService,
+        log: &DiagnosticService,
+    ) {
+        match result {
+            Ok(installer_path) => {
+                let req = LaunchRequest {
+                    file_name: installer_path.to_string_lossy().into_owned(),
+                    arguments: Some(INSTALLER_ARGS.to_owned()),
+                    working_directory: None,
+                };
+                let _ = ShellLauncher.launch(&req);
+            }
+            Err(err) => {
+                log.log_warn(&format!("Update download failed: {err}"), None);
+                let msg = format!("The update could not be completed.\n\n{err}");
+                GlassMessageBox::show(
+                    owner,
+                    appearance,
+                    &GlassMessageBoxOptions::new("Update failed", &msg)
+                        .with_kind(GlassMessageKind::Error),
+                );
+            }
+        }
+    }
+
+    /// Consumes a completed check or download and presents the appropriate
+    /// dialog on the UI thread. `notify` is posted when a download started
+    /// here is done.
     pub fn handle_result(
         &mut self,
         owner: Option<HWND>,
         appearance: &AppearanceService,
         is_portable: bool,
         updates_dir: &Path,
+        notify: (HWND, u32),
         log: &DiagnosticService,
     ) {
         self.busy = false;
+        if let Some(result) = self.downloaded.lock().ok().and_then(|mut g| g.take()) {
+            Self::finish_download(result, owner, appearance, log);
+            return;
+        }
         let Some(check) = self.pending.lock().ok().and_then(|mut g| g.take()) else {
             return;
         };
@@ -289,6 +355,7 @@ impl UpdateController {
                     &current,
                     is_portable,
                     updates_dir,
+                    notify,
                     log,
                 );
             }
@@ -305,13 +372,14 @@ impl UpdateController {
 
     #[allow(clippy::too_many_arguments)]
     fn present_offer(
-        &self,
+        &mut self,
         owner: Option<HWND>,
         appearance: &AppearanceService,
         release: &ReleaseInfo,
         current: &str,
         is_portable: bool,
         updates_dir: &Path,
+        notify: (HWND, u32),
         log: &DiagnosticService,
     ) {
         let title = format!("GlassFolders {} is available", release.version_text());
@@ -373,27 +441,14 @@ impl UpdateController {
             return;
         }
 
-        let client = WinHttpUpdateClient;
-        match download_and_verify(&client, release, updates_dir, identity::IS_FINAL) {
-            Ok(installer_path) => {
-                let req = LaunchRequest {
-                    file_name: installer_path.to_string_lossy().into_owned(),
-                    arguments: Some(INSTALLER_ARGS.to_owned()),
-                    working_directory: None,
-                };
-                let _ = ShellLauncher.launch(&req);
-            }
-            Err(err) => {
-                log.log_warn(&format!("Update download failed: {err}"), None);
-                let emsg = format!("The update could not be completed.\n\n{err}");
-                GlassMessageBox::show(
-                    owner,
-                    appearance,
-                    &GlassMessageBoxOptions::new("Update failed", &emsg)
-                        .with_kind(GlassMessageKind::Error),
-                );
-            }
-        }
+        log.log_info(&format!("Downloading update {}", release.version_text()));
+        self.start_download(
+            WinHttpUpdateClient,
+            release.clone(),
+            updates_dir.to_path_buf(),
+            identity::IS_FINAL,
+            notify,
+        );
     }
 }
 
@@ -530,6 +585,33 @@ mod tests {
         let err_sz = download_and_verify(&good_client, &small_rel, &dir, true).unwrap_err();
         assert!(err_sz.contains("larger than the release says"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_runs_in_the_background_and_leaves_its_result() {
+        let dir = std::env::temp_dir().join(format!("gf-update-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let release = sample_release(3);
+        let client = FakeUpdateClient {
+            latest: Ok(None),
+            checksums: String::new(),
+            installer_bytes: b"abc".to_vec(),
+        };
+        // A real hidden window: a null one would post to this test's own thread.
+        let window = gf_win::message_window::MessageWindow::create().unwrap();
+        let mut ctrl = UpdateController::new();
+        ctrl.start_download(client, release, dir.clone(), true, (window.hwnd(), 0x8000));
+        assert!(ctrl.busy);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let result = loop {
+            if let Some(result) = ctrl.downloaded.lock().unwrap().take() {
+                break result;
+            }
+            assert!(std::time::Instant::now() < deadline, "download never ended");
+            thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(result.unwrap_err().contains("checksum"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

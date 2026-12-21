@@ -18,14 +18,12 @@ use gf_core::model::{
     AppSettings, AppTheme, FolderDef, FolderItem, FolderItemType, FolderSize, GlassAppearance,
 };
 use gf_core::popup::PopupGrid;
-use gf_ui::dialogs::{
-    GlassMessageBox, GlassMessageBoxOptions, GlassMessageButtons, GlassMessageKind,
-};
+use gf_ui::dialogs::GlassMessageBox;
 use gf_ui::geometry::{PathData, folder_glyphs};
 use gf_ui::glass::card::{GlassCard, SHADOW_MARGIN};
 use gf_ui::glass::snapshot::BackdropSnapshot;
 use gf_ui::graphics::{Brush, Color, GradientStop, OffscreenSurface, Rect, Transform2D};
-use gf_ui::menu::{GlassMenuItem, GlassMenuPanel};
+use gf_ui::menu::GlassMenuPanel;
 use gf_ui::theme::ThemeColors;
 use gf_ui::widget::WidgetHost;
 use gf_ui::window::WindowHandler;
@@ -40,6 +38,7 @@ use crate::settings::{
     SETTINGS_CARD_HEIGHT, SETTINGS_CARD_WIDTH, SettingsModel, SettingsPage, SettingsWindow,
 };
 use crate::tile::FolderTile;
+use crate::tile_menu::{build_tile_menu, delete_folder_message, delete_folder_question};
 use crate::wallpaper::{TileBackdrop, TilePlateBackdrop};
 
 const SCENE_WIDTH: i32 = 1920;
@@ -553,14 +552,8 @@ fn render_message_box_sample(
     appearance: &GlassAppearance,
     is_light: bool,
 ) -> Result<(), String> {
-    let opts = GlassMessageBoxOptions::new(
-        "Delete folder",
-        "Remove the \"Work\" folder from your desktop?\n\nYour applications, shortcuts, and files will not be deleted.",
-    )
-    .with_kind(GlassMessageKind::Warning)
-    .with_buttons(GlassMessageButtons::YesNo)
-    .with_labels("Delete", "Cancel")
-    .with_danger_yes(true);
+    let message = delete_folder_message("Work");
+    let opts = delete_folder_question(&message);
 
     let card_screen_px = centered_card_px(440.0, 220.0);
     let snapshot = BackdropSnapshot::from_pixels(
@@ -593,40 +586,20 @@ fn render_context_menu_sample(
     wallpaper: &[u8],
     is_light: bool,
 ) -> Result<(), String> {
-    let items = vec![
-        GlassMenuItem::action(1, "Open"),
-        GlassMenuItem::action(2, "Rename..."),
-        GlassMenuItem::submenu("Change Icon", vec![GlassMenuItem::action(10, "Briefcase")]),
-        GlassMenuItem::Separator,
-        GlassMenuItem::action(3, "Add Application..."),
-        GlassMenuItem::submenu(
-            "Add File or Folder",
-            vec![GlassMenuItem::action(11, "Files...")],
-        ),
-        GlassMenuItem::Separator,
-        GlassMenuItem::action(6, "Appearance..."),
-        GlassMenuItem::submenu(
-            "Size",
-            vec![
-                GlassMenuItem::checkable(20, "Small", false),
-                GlassMenuItem::checkable(21, "Medium", true),
-                GlassMenuItem::checkable(22, "Large", false),
-            ],
-        ),
-        GlassMenuItem::submenu(
-            "Move to Monitor",
-            vec![GlassMenuItem::checkable(30, "Display 1 (Primary)", true)],
-        ),
-        GlassMenuItem::Separator,
-        GlassMenuItem::action(7, "Delete Folder"),
-        GlassMenuItem::Separator,
-        GlassMenuItem::action(8, "Settings..."),
-        GlassMenuItem::action(99, "Exit GlassFolders"),
-    ];
+    let folder = FolderDef {
+        glyph: "Briefcase".to_owned(),
+        ..FolderDef::default()
+    };
+    let monitor = MonitorDescriptor {
+        key: "SAMPLE".to_owned(),
+        name: "Display 1 (Primary)".to_owned(),
+        ..MonitorDescriptor::default()
+    };
+    let items = build_tile_menu(&folder, &[monitor], Some("SAMPLE"));
 
     let theme = *ThemeColors::for_light(is_light);
-    // Highlight "Appearance..." (index 7) to demonstrate hover pill styling.
-    let menu_surface = GlassMenuPanel::render_offscreen(items, theme, Some(7), SCENE_DPI)
+    // Highlight "Appearance..." (index 5) to demonstrate hover pill styling.
+    let menu_surface = GlassMenuPanel::render_offscreen(items, theme, Some(5), SCENE_DPI)
         .ok_or_else(|| format!("GlassMenuPanel offscreen failed for {filename}"))?;
 
     let pad = 32u32;

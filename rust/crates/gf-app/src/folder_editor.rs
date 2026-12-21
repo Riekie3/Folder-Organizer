@@ -24,11 +24,11 @@ use gf_ui::widget::{
 };
 use gf_ui::window::{CursorKind, MouseButton};
 use gf_win::shell::dialogs::{choose_folder_picture_options, pick_open_paths};
-use gf_win::wic::max_frame_dimension;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
 use windows::core::Result;
 
+use crate::folder_picture;
 use crate::tile::FolderIconView;
 
 const CARD_WIDTH: f32 = 560.0;
@@ -948,9 +948,16 @@ impl FolderEditorDialog {
                 if let Ok(picked) =
                     pick_open_paths(Some(window.hwnd()), &choose_folder_picture_options(label))
                     && let Some(src) = picked.first()
-                    && max_frame_dimension(src).is_ok()
                 {
-                    draft.custom_icon_path = Some(src.to_string_lossy().into_owned());
+                    match folder_picture::check(src) {
+                        Ok(()) => {
+                            draft.custom_icon_path = Some(src.to_string_lossy().into_owned());
+                        }
+                        Err(reason) => {
+                            let owner = Some(window.hwnd());
+                            folder_picture::report_rejected(owner, appearance, None, &reason);
+                        }
+                    }
                 }
                 continue;
             }

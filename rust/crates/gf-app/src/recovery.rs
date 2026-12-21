@@ -142,6 +142,7 @@ impl ExplorerRecoveryDriver {
         &mut self,
         host: &mut dyn DesktopHost,
         surfaces: &[DesktopSurface],
+        expected_ids: &[String],
         mut watcher: Option<&mut ShellWatcher>,
         log: &DiagnosticService,
     ) {
@@ -153,7 +154,8 @@ impl ExplorerRecoveryDriver {
             },
             || {
                 let h = host_cell.borrow();
-                verify_all_surfaces(*h, surfaces)
+                // Reattaching has just shown every tile, hidden ones included.
+                verify_all_surfaces(*h, surfaces, expected_ids, true)
             },
         );
     }
@@ -215,19 +217,38 @@ pub fn reattach_all_surfaces(
     all_ok
 }
 
-/// Verifies that the desktop shell is valid and every live tile has its
-/// expected owner/parent and visibility.
-pub fn verify_all_surfaces(host: &dyn DesktopHost, surfaces: &[DesktopSurface]) -> bool {
+/// Whether `folder_id` has a tile whose window still exists.
+pub fn has_live_tile(surfaces: &[DesktopSurface], folder_id: &str) -> bool {
+    surfaces.iter().any(|s| s.id() == folder_id && s.is_alive())
+}
+
+/// Whether every folder in `expected_ids` has a tile whose window still exists.
+pub fn tiles_are_present(surfaces: &[DesktopSurface], expected_ids: &[String]) -> bool {
+    expected_ids.iter().all(|id| has_live_tile(surfaces, id))
+}
+
+/// Verifies that the desktop shell is valid, every folder in `expected_ids`
+/// has a tile, and every live tile has its expected owner/parent and
+/// visibility. While the user hides the tiles (`visible` is false) only their
+/// existence is checked, so hiding never counts as a fault.
+pub fn verify_all_surfaces(
+    host: &dyn DesktopHost,
+    surfaces: &[DesktopSurface],
+    expected_ids: &[String],
+    visible: bool,
+) -> bool {
     let Some(desktop) = host.desktop() else {
         return false;
     };
     if !desktop.is_valid() {
         return false;
     }
-    surfaces
-        .iter()
-        .filter(|s| s.hwnd().is_some())
-        .all(|s| host.is_attached(s))
+    tiles_are_present(surfaces, expected_ids)
+        && (!visible
+            || surfaces
+                .iter()
+                .filter(|s| s.hwnd().is_some())
+                .all(|s| host.is_attached(s)))
 }
 
 #[cfg(test)]
@@ -281,7 +302,8 @@ mod tests {
         driver.recover_now();
         assert_eq!(driver.state(), RecoveryState::WaitingForShell);
 
-        driver.on_timer_desktop(&mut host, &surfaces, None, &log);
+        let ids = ["rec-1".to_owned(), "rec-2".to_owned()];
+        driver.on_timer_desktop(&mut host, &surfaces, &ids, None, &log);
 
         assert_eq!(driver.state(), RecoveryState::Healthy);
         assert_eq!(driver.reattach_count(), 1);
@@ -289,14 +311,23 @@ mod tests {
         assert_eq!(surfaces.len(), 2);
         assert_eq!(surfaces[0].hwnd(), h1);
         assert_eq!(surfaces[1].hwnd(), h2);
-        assert!(verify_all_surfaces(&host, &surfaces));
+        assert!(verify_all_surfaces(&host, &surfaces, &ids, true));
+
+        // Hidden tiles are fine only while they are meant to be hidden.
+        surfaces[0].window().unwrap().hide();
+        assert!(!verify_all_surfaces(&host, &surfaces, &ids, true));
+        assert!(verify_all_surfaces(&host, &surfaces, &ids, false));
+        surfaces[0].window().unwrap().show_no_activate();
+        // A folder without a tile is a fault even though every tile is healthy.
+        let more = ["rec-1".to_owned(), "no-tile".to_owned()];
+        assert!(!verify_all_surfaces(&host, &surfaces, &more, true));
 
         // VerifyOrRecover when healthy does not arm a recovery loop.
         let verify_calls = Rc::new(Cell::new(0));
         let vc = verify_calls.clone();
         driver.verify_or_recover(|| {
             vc.set(vc.get() + 1);
-            verify_all_surfaces(&host, &surfaces)
+            verify_all_surfaces(&host, &surfaces, &ids, true)
         });
         assert_eq!(verify_calls.get(), 1);
         assert_eq!(driver.state(), RecoveryState::Healthy);

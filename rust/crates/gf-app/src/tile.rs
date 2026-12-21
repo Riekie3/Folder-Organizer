@@ -375,6 +375,17 @@ pub struct FolderTile {
     on_drag_move: Option<DragCallback>,
     on_drag_end: Option<DragCallback>,
     on_context_menu: Option<ContextMenuCallback>,
+    on_lost: Option<Box<dyn FnMut()>>,
+}
+
+impl Drop for FolderTile {
+    /// The tile lives in its window, so this also runs when something other
+    /// than the app destroys that window (`DesktopSurface.Lost`).
+    fn drop(&mut self) {
+        if let Some(on_lost) = self.on_lost.as_mut() {
+            on_lost();
+        }
+    }
 }
 
 impl FolderTile {
@@ -410,6 +421,7 @@ impl FolderTile {
             on_drag_move: None,
             on_drag_end: None,
             on_context_menu: None,
+            on_lost: None,
         };
         tile.update_label();
         tile
@@ -431,6 +443,12 @@ impl FolderTile {
     /// mouse button.
     pub fn with_on_click(mut self, callback: impl FnMut() + 'static) -> Self {
         self.on_click = Some(Box::new(callback));
+        self
+    }
+
+    /// Registers a callback fired when the tile's window is destroyed.
+    pub fn with_on_lost(mut self, callback: impl FnMut() + 'static) -> Self {
+        self.on_lost = Some(Box::new(callback));
         self
     }
 
