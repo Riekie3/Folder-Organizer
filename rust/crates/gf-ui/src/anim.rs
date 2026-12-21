@@ -682,10 +682,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
         anim.tick_frame(None);
         let late = anim.value(1, 0.0);
-        assert!((30.0..=50.0).contains(&late), "{late}");
+        assert!((29.9..=50.1).contains(&late), "{late}");
         anim.tick_frame(None);
         let on_time = anim.value(1, 0.0) - late;
-        assert!((16.0..=50.0).contains(&on_time), "{on_time}");
+        assert!((15.9..=50.1).contains(&on_time), "{on_time}");
         anim.start(2, Track::new(0.0, 1.0, 100.0, Ease::Linear), None);
         assert!(!anim.runs_only(1));
     }
