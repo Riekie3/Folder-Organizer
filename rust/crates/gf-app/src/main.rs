@@ -56,7 +56,10 @@ use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, kill_timer, post_message, run_message_loop_with, set_timer,
 };
 use gf_win::native_menu::{NativeMenuItem, show_popup_menu};
-use gf_win::shell::dialogs::{pick_open_paths, popup_add_items_options};
+use gf_win::shell::dialogs::{
+    add_applications_options, add_files_options, add_folders_options, pick_open_paths,
+    popup_add_items_options,
+};
 use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
 use gf_win::shell::shortcut::ShellShortcutResolver;
@@ -99,6 +102,9 @@ const WM_APP_POPUP_FILES_DROPPED: u32 = WM_APP + 0x23;
 const WM_APP_POPUP_ADD_ITEMS: u32 = WM_APP + 0x24;
 
 const MENU_CMD_OPEN: u32 = 1;
+const MENU_CMD_ADD_APPLICATION: u32 = 2;
+const MENU_CMD_ADD_FILES: u32 = 3;
+const MENU_CMD_ADD_FOLDERS: u32 = 4;
 const MENU_CMD_SIZE_SMALL: u32 = 10;
 const MENU_CMD_SIZE_MEDIUM: u32 = 11;
 const MENU_CMD_SIZE_LARGE: u32 = 12;
@@ -859,8 +865,16 @@ fn run_ui(
                             folder.size == FolderSize::Large,
                         ),
                     ];
+                    let add_file_folder_items = vec![
+                        NativeMenuItem::action(MENU_CMD_ADD_FILES, "Files..."),
+                        NativeMenuItem::action(MENU_CMD_ADD_FOLDERS, "Folder..."),
+                    ];
                     let menu = vec![
                         NativeMenuItem::action(MENU_CMD_OPEN, "Open"),
+                        NativeMenuItem::Separator,
+                        NativeMenuItem::action(MENU_CMD_ADD_APPLICATION, "Add Application..."),
+                        NativeMenuItem::submenu("Add File or Folder", add_file_folder_items),
+                        NativeMenuItem::Separator,
                         NativeMenuItem::submenu("Size", size_items),
                         NativeMenuItem::submenu("Move to Monitor", monitor_items),
                         NativeMenuItem::Separator,
@@ -876,6 +890,80 @@ fn run_ui(
                                     WPARAM(index),
                                     LPARAM(0),
                                 );
+                            }
+                            MENU_CMD_ADD_APPLICATION
+                            | MENU_CMD_ADD_FILES
+                            | MENU_CMD_ADD_FOLDERS => {
+                                let opts = match cmd {
+                                    MENU_CMD_ADD_APPLICATION => {
+                                        add_applications_options(&folder.name)
+                                    }
+                                    MENU_CMD_ADD_FOLDERS => add_folders_options(&folder.name),
+                                    _ => add_files_options(&folder.name),
+                                };
+                                if let Ok(paths) = pick_open_paths(None, &opts)
+                                    && !paths.is_empty()
+                                {
+                                    let added = add_paths_to_folder(
+                                        &mut folder_manager,
+                                        &folder_id,
+                                        &paths,
+                                    );
+                                    if !added.is_empty()
+                                        && let Some(updated) =
+                                            folder_manager.get_folder(&folder_id).cloned()
+                                    {
+                                        if let Some(win) = surface.window() {
+                                            let _ = win.with_handler::<FolderTile, _>(|tile| {
+                                                let m = tile.metrics();
+                                                tile.apply(&updated, m, settings.show_item_count);
+                                            });
+                                            win.invalidate();
+                                        }
+                                        if let Some(open) = active_popup.as_ref()
+                                            && open.tile_index == index
+                                        {
+                                            let _ = open.window.with_handler_ctx::<FolderPopup, _>(
+                                                |p, ctx| p.refresh_folder(updated.clone(), ctx),
+                                            );
+                                            let dpi_scale =
+                                                f64::from(open.window.dpi().max(96)) / 96.0;
+                                            let icon_px = (appearance.icon_size * dpi_scale)
+                                                .round()
+                                                .max(16.0)
+                                                as u32;
+                                            let mut missing = Vec::new();
+                                            for item in &added {
+                                                if let Some(icon) =
+                                                    icon_cache.try_get_cached(item, icon_px)
+                                                {
+                                                    let _ = open
+                                                        .window
+                                                        .with_handler::<FolderPopup, _>(|p| {
+                                                            p.set_item_icon(item.id.clone(), icon)
+                                                        });
+                                                } else {
+                                                    missing.push(item.clone());
+                                                }
+                                            }
+                                            if !missing.is_empty() {
+                                                icon_cache.load_missing(
+                                                    missing,
+                                                    icon_px,
+                                                    dispatch_hwnd,
+                                                    WM_APP_ICON_READY,
+                                                    Arc::clone(&pending_icons),
+                                                );
+                                            }
+                                            open.window.invalidate();
+                                        }
+                                        log.log_info(&format!(
+                                            "Added {} items to '{}'",
+                                            added.len(),
+                                            updated.name
+                                        ));
+                                    }
+                                }
                             }
                             MENU_CMD_SIZE_SMALL | MENU_CMD_SIZE_MEDIUM | MENU_CMD_SIZE_LARGE => {
                                 let new_size = match cmd {
@@ -1324,6 +1412,23 @@ fn set_tile_drag_over(surfaces: &[DesktopSurface], index: usize, drag_over: bool
     }
 }
 
+/// Resolves `paths` through [`ShellShortcutResolver`] and appends each item to
+/// `folder_id`, returning the newly added items.
+pub(crate) fn add_paths_to_folder(
+    folder_manager: &mut FolderManager,
+    folder_id: &str,
+    paths: &[PathBuf],
+) -> Vec<FolderItem> {
+    let mut added = Vec::with_capacity(paths.len());
+    for path in paths {
+        let item = folder_item_from_path(path);
+        if folder_manager.add_item(folder_id, item.clone()) {
+            added.push(item);
+        }
+    }
+    added
+}
+
 /// Resolves a dropped or picked filesystem path into a [`FolderItem`] via
 /// [`ShellShortcutResolver`] (handling `.lnk`, `.url`, folders, executables,
 /// files, and Store app AUMIDs).
@@ -1439,4 +1544,48 @@ fn select_visible_folders(manager: &FolderManager) -> Vec<FolderDef> {
         return visible;
     }
     ConfigurationManager::create_default_folders().folders
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_paths_to_folder_resolves_files_folders_and_urls() {
+        let root = std::env::temp_dir().join(format!("gf-add-items-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let sub_dir = root.join("DocsFolder");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let txt_file = root.join("readme.txt");
+        std::fs::write(&txt_file, b"hello").unwrap();
+        let url_file = root.join("Repo.url");
+        std::fs::write(
+            &url_file,
+            "[InternetShortcut]\r\nURL=https://example.com\r\n",
+        )
+        .unwrap();
+
+        let cfg = Arc::new(ConfigurationManager::new(Some(&data_dir)));
+        let mut manager = FolderManager::new(cfg);
+        let folder_id = manager.folders()[0].id.clone();
+        let before = manager.get_folder(&folder_id).unwrap().items.len();
+
+        let added = add_paths_to_folder(
+            &mut manager,
+            &folder_id,
+            &[txt_file.clone(), sub_dir.clone(), url_file.clone()],
+        );
+        assert_eq!(added.len(), 3);
+        assert_eq!(added[0].item_type, FolderItemType::File);
+        assert_eq!(added[1].item_type, FolderItemType::Folder);
+        assert_eq!(added[2].item_type, FolderItemType::Url);
+        assert_eq!(added[2].target_path, "https://example.com");
+        assert_eq!(
+            manager.get_folder(&folder_id).unwrap().items.len(),
+            before + 3
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
