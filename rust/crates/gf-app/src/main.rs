@@ -56,6 +56,7 @@ use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, kill_timer, post_message, run_message_loop_with, set_timer,
 };
 use gf_win::native_menu::{NativeMenuItem, show_popup_menu};
+use gf_win::shell::dialogs::{pick_open_paths, popup_add_items_options};
 use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
 use gf_win::shell::shortcut::ShellShortcutResolver;
@@ -95,6 +96,7 @@ const WM_APP_POPUP_REORDER: u32 = WM_APP + 0x20;
 const WM_APP_POPUP_DROP_ENTER: u32 = WM_APP + 0x21;
 const WM_APP_POPUP_DROP_LEAVE: u32 = WM_APP + 0x22;
 const WM_APP_POPUP_FILES_DROPPED: u32 = WM_APP + 0x23;
+const WM_APP_POPUP_ADD_ITEMS: u32 = WM_APP + 0x24;
 
 const MENU_CMD_OPEN: u32 = 1;
 const MENU_CMD_SIZE_SMALL: u32 = 10;
@@ -390,6 +392,7 @@ fn run_ui(
             );
             let close_hwnd = dispatch_hwnd;
             let reorder_hwnd = dispatch_hwnd;
+            let add_hwnd = dispatch_hwnd;
             let reorder_folder_id = folder.id.clone();
             let reorder_queue = Arc::clone(&pending_reorders);
             match FolderPopup::open(
@@ -410,6 +413,9 @@ fn run_ui(
                         guard.push((reorder_folder_id.clone(), from, to));
                     }
                     let _ = post_message(reorder_hwnd, WM_APP_POPUP_REORDER, WPARAM(0), LPARAM(0));
+                },
+                move || {
+                    let _ = post_message(add_hwnd, WM_APP_POPUP_ADD_ITEMS, WPARAM(0), LPARAM(0));
                 },
             ) {
                 Ok(popup_window) => {
@@ -601,6 +607,80 @@ fn run_ui(
                         }
                         log.log_info(&format!(
                             "Dropped {} files into open popup '{}'",
+                            added.len(),
+                            updated.name
+                        ));
+                    }
+                }
+            }
+        }
+        WM_APP_POPUP_ADD_ITEMS => {
+            if let Some(open) = active_popup.as_ref()
+                && let Some(surface) = tile_surfaces.get(open.tile_index)
+            {
+                let folder_id = surface.id().to_owned();
+                let folder_name = folder_manager
+                    .get_folder(&folder_id)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| folder_id.clone());
+                let _ = open
+                    .window
+                    .with_handler::<FolderPopup, _>(|p| p.set_showing_dialog(true));
+                let picked = pick_open_paths(
+                    Some(open.window.hwnd()),
+                    &popup_add_items_options(&folder_name),
+                );
+                let _ = open
+                    .window
+                    .with_handler::<FolderPopup, _>(|p| p.set_showing_dialog(false));
+                open.window.show();
+                if let Ok(paths) = picked
+                    && !paths.is_empty()
+                {
+                    let mut added = Vec::new();
+                    for path in paths {
+                        let item = folder_item_from_path(&path);
+                        if folder_manager.add_item(&folder_id, item.clone()) {
+                            added.push(item);
+                        }
+                    }
+                    if !added.is_empty()
+                        && let Some(updated) = folder_manager.get_folder(&folder_id).cloned()
+                    {
+                        let _ = open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
+                            p.refresh_folder(updated.clone(), ctx);
+                        });
+                        let dpi_scale = f64::from(open.window.dpi().max(96)) / 96.0;
+                        let icon_px = (appearance.icon_size * dpi_scale).round().max(16.0) as u32;
+                        let mut missing = Vec::new();
+                        for item in &added {
+                            if let Some(icon) = icon_cache.try_get_cached(item, icon_px) {
+                                let _ = open.window.with_handler::<FolderPopup, _>(|p| {
+                                    p.set_item_icon(item.id.clone(), icon);
+                                });
+                            } else {
+                                missing.push(item.clone());
+                            }
+                        }
+                        if !missing.is_empty() {
+                            icon_cache.load_missing(
+                                missing,
+                                icon_px,
+                                dispatch_hwnd,
+                                WM_APP_ICON_READY,
+                                Arc::clone(&pending_icons),
+                            );
+                        }
+                        open.window.invalidate();
+                        if let Some(win) = surface.window() {
+                            let _ = win.with_handler::<FolderTile, _>(|tile| {
+                                let m = tile.metrics();
+                                tile.apply(&updated, m, settings.show_item_count);
+                            });
+                            win.invalidate();
+                        }
+                        log.log_info(&format!(
+                            "Added {} items to '{}'",
                             added.len(),
                             updated.name
                         ));

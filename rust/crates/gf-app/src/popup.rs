@@ -1408,6 +1408,12 @@ impl FolderPopup {
         self.apply_layout_change(true, ctx);
     }
 
+    /// Marks whether a modal dialog or menu is currently open for this popup
+    /// so `WM_ACTIVATE(WA_INACTIVE)` does not dismiss it.
+    pub fn set_showing_dialog(&mut self, showing: bool) {
+        self.is_showing_dialog = showing;
+    }
+
     /// Highlights the popup grid while external Explorer files are dragged over it.
     pub fn set_file_drag_over(&mut self, active: bool, ctx: &WindowContext) {
         if self.file_drag_over != active {
@@ -1595,6 +1601,7 @@ impl FolderPopup {
         on_close: impl FnMut() + 'static,
         on_item_click: impl FnMut(FolderItem) + 'static,
         on_reorder: impl FnMut(usize, usize) + 'static,
+        on_add_items: impl FnMut() + 'static,
     ) -> WinResult<LayeredWindow> {
         let (work_area, monitor_bounds, dpi_scale) = monitor_for_rect(anchor_px);
         let geometry = PopupGeometry::compute_for_stage(
@@ -1630,7 +1637,8 @@ impl FolderPopup {
             .with_animations(animations)
             .with_show_missing_badge(show_missing_badge)
             .with_callbacks(on_close, on_item_click)
-            .with_on_reorder(on_reorder);
+            .with_on_reorder(on_reorder)
+            .with_on_add_items(on_add_items);
         let options = WindowOptions {
             title: &title,
             x: geometry.window_x,
