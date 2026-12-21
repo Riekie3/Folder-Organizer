@@ -11,10 +11,14 @@ use std::time::{Duration, Instant};
 
 use gf_core::identity::RUN_VALUE_NAME;
 use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::Memory::{
+    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetShellWindow};
 use windows::core::PCWSTR;
 
@@ -240,6 +244,22 @@ pub fn wait_for_shell_ready(timeout: Duration, extra_delay_seconds: u32) -> bool
     }
 }
 
+/// Hints Windows to trim unused pages from this process's working set after
+/// transient UI (popup, Settings, backdrop decode) closes.
+pub fn trim_working_set() -> bool {
+    // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process;
+    // passing `(usize::MAX, usize::MAX)` asks Windows to empty the working set.
+    unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        )
+    }
+    .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +366,10 @@ mod tests {
         // On a normal Windows desktop session Explorer is running; if headless CI has no
         // Explorer, timeout is 100 ms so this never hangs.
         let _ = wait_for_shell_ready(Duration::from_millis(100), 0);
+    }
+
+    #[test]
+    fn trim_working_set_succeeds_for_current_process() {
+        assert!(trim_working_set());
     }
 }

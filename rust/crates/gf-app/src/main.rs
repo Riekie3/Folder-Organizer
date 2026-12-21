@@ -79,7 +79,9 @@ use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
 use gf_win::single_instance::{
     CMD_SHOW_SETTINGS, SingleInstanceGuard, SingleInstanceNames, send_command,
 };
-use gf_win::startup::{is_startup_enabled, repair_startup_path, set_startup, wait_for_shell_ready};
+use gf_win::startup::{
+    is_startup_enabled, repair_startup_path, set_startup, trim_working_set, wait_for_shell_ready,
+};
 use gf_win::tray::{
     TrayIcon, WM_TRAY_CALLBACK, cursor_screen_pos, set_foreground as set_tray_foreground,
 };
@@ -134,6 +136,9 @@ const WM_APP_SETTINGS_EVENT: u32 = WM_APP + 0x26;
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 0x27;
 const WM_APP_IPC_COMMAND: u32 = WM_APP + 0x28;
 const WM_APP_IPC_EXIT: u32 = WM_APP + 0x29;
+
+const MEMORY_TRIM_TIMER_ID: usize = 0x4746_0301;
+const MEMORY_TRIM_DELAY_MS: u32 = 5_000;
 
 const MENU_CMD_OPEN: u32 = 1;
 const MENU_CMD_RENAME: u32 = 2;
@@ -671,6 +676,7 @@ fn run_ui(
             if let Some(old) = active_popup.take() {
                 set_tile_open(&tile_surfaces, old.tile_index, false);
                 last_popup_closed = Some((wparam.0, Instant::now()));
+                set_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID, MEMORY_TRIM_DELAY_MS);
                 log.log_info("Closed prototype popup");
             }
         }
@@ -2333,6 +2339,7 @@ fn run_ui(
                         }
                         wallpaper_service.release_cache();
                         icon_cache.trim_memory_cache();
+                        let _ = trim_working_set();
                     }
                 }
             }
@@ -2431,14 +2438,11 @@ fn run_ui(
                         }
                         TRAY_CMD_TOGGLE_HIDE => {
                             folders_hidden = !folders_hidden;
-                            if folders_hidden {
-                                if let Some(old) = active_popup.take() {
-                                    set_tile_open(&tile_surfaces, old.tile_index, false);
-                                }
-                                set_all_tiles_visible(&tile_surfaces, false);
-                            } else if !is_paused {
-                                set_all_tiles_visible(&tile_surfaces, true);
+                            let visible = tiles_should_be_visible(folders_hidden, is_paused);
+                            if !visible && let Some(old) = active_popup.take() {
+                                set_tile_open(&tile_surfaces, old.tile_index, false);
                             }
+                            set_all_tiles_visible(&tile_surfaces, visible);
                             log.log_info(&format!("Desktop folders hidden={folders_hidden}"));
                         }
                         TRAY_CMD_TOGGLE_PAUSE => {
@@ -2447,14 +2451,11 @@ fn run_ui(
                                 icon.set_paused(is_paused);
                             }
                             recovery.set_paused(is_paused);
-                            if is_paused {
-                                if let Some(old) = active_popup.take() {
-                                    set_tile_open(&tile_surfaces, old.tile_index, false);
-                                }
-                                set_all_tiles_visible(&tile_surfaces, false);
-                            } else if !folders_hidden {
-                                set_all_tiles_visible(&tile_surfaces, true);
+                            let visible = tiles_should_be_visible(folders_hidden, is_paused);
+                            if !visible && let Some(old) = active_popup.take() {
+                                set_tile_open(&tile_surfaces, old.tile_index, false);
                             }
+                            set_all_tiles_visible(&tile_surfaces, visible);
                             if let Some(w) = active_settings.as_ref() {
                                 let st = recovery.state();
                                 let msg = recovery.last_event_message().to_owned();
@@ -2587,6 +2588,13 @@ fn run_ui(
                 &tile_surfaces,
                 monitor_service.primary_monitor().dpi_scale,
             );
+            set_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID, MEMORY_TRIM_DELAY_MS);
+        }
+        WM_TIMER if wparam.0 == MEMORY_TRIM_TIMER_ID => {
+            kill_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID);
+            wallpaper_service.release_cache();
+            icon_cache.trim_memory_cache();
+            let _ = trim_working_set();
         }
         WM_TIMER if wparam.0 == TILE_SETTLE_TIMER_ID => {
             if let Some(ref mut settle) = active_settle
@@ -2607,6 +2615,7 @@ fn run_ui(
 
     drop(active_settle);
     kill_timer(dispatch_hwnd, BACKDROP_REFRESH_TIMER_ID);
+    kill_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID);
     monitor_service.dispose();
     recovery.dispose();
     if let Some(w) = active_settings.take()
@@ -3037,6 +3046,10 @@ fn set_tile_open(surfaces: &[DesktopSurface], index: usize, open: bool) {
     }
 }
 
+fn tiles_should_be_visible(folders_hidden: bool, is_paused: bool) -> bool {
+    !folders_hidden && !is_paused
+}
+
 fn set_all_tiles_visible(surfaces: &[DesktopSurface], visible: bool) {
     for surface in surfaces {
         if let Some(win) = surface.window() {
@@ -3231,5 +3244,13 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hide_all_and_pause_visibility_rules_combine_safely() {
+        assert!(tiles_should_be_visible(false, false));
+        assert!(!tiles_should_be_visible(true, false));
+        assert!(!tiles_should_be_visible(false, true));
+        assert!(!tiles_should_be_visible(true, true));
     }
 }
