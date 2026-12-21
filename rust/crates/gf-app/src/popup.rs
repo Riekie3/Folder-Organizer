@@ -20,7 +20,8 @@ use gf_core::model::{
     AnimationCategory, AnimationSettings, FolderDef, FolderItem, FolderItemType, GlassAppearance,
 };
 use gf_core::popup::{
-    PopupGrid, PopupMetrics, PopupMove, PopupNavigation, PopupPaging, PopupPlacement,
+    PopupDragPaging, PopupGrid, PopupMetrics, PopupMove, PopupNavigation, PopupPaging,
+    PopupPlacement, Turn,
 };
 use gf_ui::anim::{ANIM_TICK_MS, ANIM_TIMER_ID, AnimationService, Animator, Ease, Track};
 use gf_ui::geometry::{PathData, folder_glyphs, icons};
@@ -64,7 +65,23 @@ const CARD_HEIGHT_TRACK_KEY: u64 = 14;
 const CARD_SCALE_TRACK_KEY: u64 = 15;
 const CARD_OPACITY_TRACK_KEY: u64 = 16;
 const SHIMMER_TRACK_KEY: u64 = 17;
+const MARKER_X_TRACK_KEY: u64 = 20;
+const MARKER_Y_TRACK_KEY: u64 = 21;
+const MARKER_OPACITY_TRACK_KEY: u64 = 22;
+const GHOST_SCALE_TRACK_KEY: u64 = 23;
+const GHOST_X_TRACK_KEY: u64 = 24;
+const GHOST_Y_TRACK_KEY: u64 = 25;
+const GHOST_OPACITY_TRACK_KEY: u64 = 26;
 const ITEM_PRESS_TRACK_BASE: u64 = 1_000;
+const REFLOW_TRACK_BASE: u64 = 2_000;
+
+/// Win32 timer ID & delay for drag-over edge/dot auto-paging (`FolderPopup.PageFlipTimerId`).
+pub const PAGE_FLIP_TIMER_ID: usize = 0x4746;
+const PAGE_FLIP_DELAY_MS: u32 = 550;
+
+/// Minimum pointer movement in DIPs before a tile press turns into a reorder drag.
+const DRAG_THRESHOLD_DIP: f32 = 4.0;
+const DRAG_GHOST_LIFT_SCALE: f64 = 1.06;
 
 /// Scale applied to an item icon while pressed (`FolderPopup.xaml.cs` line 482).
 const ITEM_PRESS_SCALE: f64 = 0.94;
@@ -398,6 +415,53 @@ enum HeaderButton {
     Close,
 }
 
+/// Active intra-folder item reorder drag state (`FolderPopup.xaml.cs` lines 851–1338).
+struct ActiveDrag {
+    item_id: String,
+    item: FolderItem,
+    grab_x_dip: f32,
+    grab_y_dip: f32,
+    ghost_x_dip: f32,
+    ghost_y_dip: f32,
+    ghost_scale: f32,
+    drop_index: Option<usize>,
+    marker_visible: bool,
+    marker_x: f32,
+    marker_y: f32,
+    marker_opacity: f32,
+    page_flip_zone: Option<i32>,
+    page_flip_pending: Option<Turn>,
+    page_flip_timer_running: bool,
+}
+
+/// Lifted tile settling into its landing cell or fading out after drag end.
+struct SettlingGhost {
+    item: FolderItem,
+    x_dip: f32,
+    y_dip: f32,
+    scale: f32,
+    opacity: f32,
+}
+
+/// Drop marker state passed into `PopupContentView`.
+#[derive(Clone, Copy)]
+struct DropMarkerView {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    opacity: f32,
+}
+
+/// Lifted ghost rendered above the card in `DragLayer`.
+struct GhostView<'a> {
+    item: &'a FolderItem,
+    x_dip: f32,
+    y_dip: f32,
+    scale: f32,
+    opacity: f32,
+}
+
 /// Interactive folder popup handler (`WindowHandler`).
 pub struct FolderPopup {
     folder: FolderDef,
@@ -420,6 +484,17 @@ pub struct FolderPopup {
     card_opacity: f32,
     /// Per-slot icon press scale (`ItemPress`, 0.94 when pressed, 1.0 at rest).
     item_press_scales: HashMap<usize, f32>,
+    /// Pointer press candidate waiting for drag threshold (`(local_idx, down_x_dip, down_y_dip)`).
+    drag_candidate: Option<(usize, f32, f32)>,
+    active_drag: Option<ActiveDrag>,
+    settling_ghost: Option<SettlingGhost>,
+    /// Per-item reflow target offsets `(dx, dy)` in design space while dragging.
+    reflow_targets: HashMap<String, (f32, f32)>,
+    /// Per-item current animated offsets `(dx, dy)` in design space.
+    reflow_current: HashMap<String, (f32, f32)>,
+    /// Stable track-pair slot index per item ID for smooth reflow & post-drop glide.
+    reflow_track_slots: HashMap<String, u64>,
+    next_reflow_slot: u64,
     is_closing: bool,
     close_done: Rc<Cell<bool>>,
     appearance: GlassAppearance,
@@ -448,6 +523,7 @@ pub struct FolderPopup {
     on_close: Option<Box<dyn FnMut()>>,
     on_item_click: Option<Box<dyn FnMut(FolderItem)>>,
     on_add_items: Option<Box<dyn FnMut()>>,
+    on_reorder: Option<Box<dyn FnMut(usize, usize)>>,
 }
 
 impl FolderPopup {
@@ -483,6 +559,13 @@ impl FolderPopup {
             card_scale: 1.0,
             card_opacity: 1.0,
             item_press_scales: HashMap::new(),
+            drag_candidate: None,
+            active_drag: None,
+            settling_ghost: None,
+            reflow_targets: HashMap::new(),
+            reflow_current: HashMap::new(),
+            reflow_track_slots: HashMap::new(),
+            next_reflow_slot: 0,
             is_closing: false,
             close_done: Rc::new(Cell::new(false)),
             geometry,
@@ -514,6 +597,7 @@ impl FolderPopup {
             on_close: None,
             on_item_click: None,
             on_add_items: None,
+            on_reorder: None,
         }
     }
 
@@ -573,6 +657,7 @@ impl FolderPopup {
         if self.is_closing || self.closing_signaled {
             return;
         }
+        self.cancel_drag_immediately(ctx);
         self.is_closing = true;
         self.hovered_header = None;
         self.pressed_header = None;
@@ -672,11 +757,600 @@ impl FolderPopup {
         self.is_closing
     }
 
+    #[cfg(test)]
+    pub fn is_dragging(&self) -> bool {
+        self.active_drag.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn item_ids(&self) -> Vec<String> {
+        self.folder.items.iter().map(|i| i.id.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub fn reflow_offset_for(&self, item_id: &str) -> (f32, f32) {
+        self.reflow_current
+            .get(item_id)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+
+    fn reflow_track_keys(&mut self, item_id: &str) -> (u64, u64) {
+        let slot = if let Some(&slot) = self.reflow_track_slots.get(item_id) {
+            slot
+        } else {
+            let slot = self.next_reflow_slot;
+            self.next_reflow_slot += 1;
+            self.reflow_track_slots.insert(item_id.to_owned(), slot);
+            slot
+        };
+        (
+            REFLOW_TRACK_BASE + slot * 2,
+            REFLOW_TRACK_BASE + slot * 2 + 1,
+        )
+    }
+
+    fn begin_drag(
+        &mut self,
+        local_idx: usize,
+        down_x_dip: f32,
+        down_y_dip: f32,
+        cur_x_dip: f32,
+        cur_y_dip: f32,
+        ctx: &WindowContext,
+    ) {
+        let (page_start, _) = self.page_slice();
+        let Some(item) = self.folder.items.get(page_start + local_idx).cloned() else {
+            return;
+        };
+        let cell = self.geometry.item_cell_design_rect(local_idx);
+        let card = self.current_card_dips();
+        let fit = self.geometry.fit_scale;
+        let cell_left_dip = card.left + cell.left * fit;
+        let cell_top_dip = card.top + cell.top * fit;
+        let grab_x_dip = down_x_dip - cell_left_dip;
+        let grab_y_dip = down_y_dip - cell_top_dip;
+
+        self.settling_ghost = None;
+        self.reflow_targets.clear();
+        self.reflow_current.clear();
+
+        self.animator.scale(
+            &self.animations,
+            GHOST_SCALE_TRACK_KEY,
+            (1.0, DRAG_GHOST_LIFT_SCALE),
+            140.0,
+            AnimationCategory::DragGhost,
+            Some(ctx),
+        );
+        let ghost_scale = self
+            .animator
+            .value(GHOST_SCALE_TRACK_KEY, DRAG_GHOST_LIFT_SCALE) as f32;
+
+        self.active_drag = Some(ActiveDrag {
+            item_id: item.id.clone(),
+            item,
+            grab_x_dip,
+            grab_y_dip,
+            ghost_x_dip: cur_x_dip - grab_x_dip,
+            ghost_y_dip: cur_y_dip - grab_y_dip,
+            ghost_scale,
+            drop_index: Some(page_start + local_idx),
+            marker_visible: false,
+            marker_x: cell.left + 10.0,
+            marker_y: cell.top,
+            marker_opacity: 0.0,
+            page_flip_zone: None,
+            page_flip_pending: None,
+            page_flip_timer_running: false,
+        });
+        ctx.set_capture();
+        self.update_drag_move(cur_x_dip, cur_y_dip, ctx);
+    }
+
+    fn update_drag_move(&mut self, x_dip: f32, y_dip: f32, ctx: &WindowContext) {
+        let Some((grab_x, grab_y)) = self
+            .active_drag
+            .as_ref()
+            .map(|d| (d.grab_x_dip, d.grab_y_dip))
+        else {
+            return;
+        };
+        if let Some(drag) = self.active_drag.as_mut() {
+            drag.ghost_x_dip = x_dip - grab_x;
+            drag.ghost_y_dip = y_dip - grab_y;
+        }
+
+        let card = self.current_card_dips();
+        if !rect_contains(card, x_dip, y_dip) {
+            if let Some(drag) = self.active_drag.as_mut() {
+                drag.drop_index = None;
+                drag.marker_visible = false;
+                drag.marker_opacity = 0.0;
+                drag.page_flip_zone = None;
+            }
+            self.stop_page_flip_timer(ctx);
+            self.reset_drag_reflow(ctx);
+            ctx.invalidate();
+            return;
+        }
+
+        let fit = self.geometry.fit_scale.max(0.01);
+        let dx = (x_dip - card.left) / fit;
+        let dy = (y_dip - card.top) / fit;
+        let grid_rect = self.geometry.grid_host_design_rect();
+        let gx = f64::from(dx - grid_rect.left);
+        let gy = f64::from(dy - grid_rect.top);
+        let grid_w = f64::from(grid_rect.width());
+        let grid_h = f64::from(grid_rect.height());
+        let cols = self.geometry.grid.columns;
+        let rows = self.geometry.visible_rows;
+        let page_size = self.active_grid().page_size();
+        let item_count = self.folder.items.len() as i32;
+
+        let drop_index = PopupPaging::drop_index(
+            gx,
+            gy,
+            grid_w,
+            grid_h,
+            cols,
+            rows,
+            self.current_page,
+            page_size,
+            item_count,
+        )
+        .max(0) as usize;
+
+        if let Some(drag) = self.active_drag.as_mut() {
+            drag.drop_index = Some(drop_index);
+        }
+        self.update_drop_marker(drop_index, ctx);
+        self.apply_drag_reflow(drop_index, ctx);
+
+        let dot_page = self.hit_page_dot(dx, dy).map(|p| p as i32);
+        let turn = PopupDragPaging::target(
+            gx,
+            gy,
+            grid_w,
+            grid_h,
+            self.current_page,
+            self.total_pages(),
+            dot_page,
+            PopupDragPaging::EDGE_ZONE,
+        );
+        self.update_page_flip(turn, ctx);
+        ctx.invalidate();
+    }
+
+    fn update_drop_marker(&mut self, drop_index: usize, ctx: &WindowContext) {
+        let page_size = self.active_grid().page_size().max(1) as usize;
+        let page_start = self.current_page.max(0) as usize * page_size;
+        let Some(local) = drop_index.checked_sub(page_start) else {
+            self.hide_drop_marker(ctx);
+            return;
+        };
+        if local >= page_size {
+            self.hide_drop_marker(ctx);
+            return;
+        }
+        let cell = self.geometry.item_cell_design_rect(local);
+        let target_x = cell.left + 10.0;
+        let target_y = cell.top;
+        let was_visible = self
+            .active_drag
+            .as_ref()
+            .is_some_and(|d| d.marker_visible && d.marker_opacity > 0.001);
+
+        if was_visible {
+            let cur_x = self.active_drag.as_ref().map_or(target_x, |d| d.marker_x);
+            let cur_y = self.active_drag.as_ref().map_or(target_y, |d| d.marker_y);
+            if (cur_x - target_x).abs() > 0.5 || (cur_y - target_y).abs() > 0.5 {
+                let dur = self
+                    .animations
+                    .duration_ms(140.0, AnimationCategory::DragGhost);
+                self.animator.start(
+                    MARKER_X_TRACK_KEY,
+                    Track::new(f64::from(cur_x), f64::from(target_x), dur, Ease::CubicOut),
+                    Some(ctx),
+                );
+                self.animator.start(
+                    MARKER_Y_TRACK_KEY,
+                    Track::new(f64::from(cur_y), f64::from(target_y), dur, Ease::CubicOut),
+                    Some(ctx),
+                );
+                if let Some(drag) = self.active_drag.as_mut() {
+                    drag.marker_x =
+                        self.animator.value(MARKER_X_TRACK_KEY, f64::from(target_x)) as f32;
+                    drag.marker_y =
+                        self.animator.value(MARKER_Y_TRACK_KEY, f64::from(target_y)) as f32;
+                }
+            }
+        } else {
+            self.animator
+                .set_immediate(MARKER_X_TRACK_KEY, f64::from(target_x), Some(ctx));
+            self.animator
+                .set_immediate(MARKER_Y_TRACK_KEY, f64::from(target_y), Some(ctx));
+            self.animator.fade(
+                &self.animations,
+                MARKER_OPACITY_TRACK_KEY,
+                (0.0, 1.0),
+                120.0,
+                AnimationCategory::DragGhost,
+                Some(ctx),
+            );
+            if let Some(drag) = self.active_drag.as_mut() {
+                drag.marker_visible = true;
+                drag.marker_x = target_x;
+                drag.marker_y = target_y;
+                drag.marker_opacity = self.animator.value(MARKER_OPACITY_TRACK_KEY, 1.0) as f32;
+            }
+        }
+    }
+
+    fn hide_drop_marker(&mut self, ctx: &WindowContext) {
+        self.animator
+            .set_immediate(MARKER_OPACITY_TRACK_KEY, 0.0, Some(ctx));
+        if let Some(drag) = self.active_drag.as_mut() {
+            drag.marker_visible = false;
+            drag.marker_opacity = 0.0;
+        }
+    }
+
+    fn apply_drag_reflow(&mut self, drop_index: usize, ctx: &WindowContext) {
+        let Some(drag_item_id) = self.active_drag.as_ref().map(|d| d.item_id.clone()) else {
+            return;
+        };
+        let (page_start, page_count) = self.page_slice();
+        if page_count == 0 {
+            return;
+        }
+        let cols = self.geometry.grid.columns.max(1);
+        let rows = self.geometry.visible_rows.max(1);
+        let cells = cols * rows;
+        let cell_w = PopupMetrics::CELL_WIDTH as f32;
+        let cell_h = PopupMetrics::CELL_HEIGHT as f32;
+
+        let source_local = (0..page_count)
+            .find(|&i| self.folder.items[page_start + i].id == drag_item_id)
+            .map_or(-1, |i| i as i32);
+        let gap_local = drop_index as i32 - page_start as i32;
+        let slots = PopupDragPaging::reflow_slots(page_count as i32, source_local, gap_local);
+
+        let page_ids: Vec<String> = (0..page_count)
+            .map(|i| self.folder.items[page_start + i].id.clone())
+            .collect();
+
+        for (i, id) in page_ids.into_iter().enumerate() {
+            if i as i32 == source_local {
+                continue;
+            }
+            let slot = slots[i];
+            if slot < 0 {
+                continue;
+            }
+            let offset = if slot >= cells {
+                (cell_w, 0.0)
+            } else {
+                let dx = (slot % cols) - (i as i32 % cols);
+                let dy = (slot / cols) - (i as i32 / cols);
+                (dx as f32 * cell_w, dy as f32 * cell_h)
+            };
+            if self.reflow_targets.get(&id).copied() == Some(offset) {
+                continue;
+            }
+            self.reflow_targets.insert(id.clone(), offset);
+            let (kx, ky) = self.reflow_track_keys(&id);
+            let cur = self.reflow_current.get(&id).copied().unwrap_or((0.0, 0.0));
+            let dur = self
+                .animations
+                .duration_ms(170.0, AnimationCategory::DragGhost);
+            self.animator.start(
+                kx,
+                Track::new(f64::from(cur.0), f64::from(offset.0), dur, Ease::CubicOut),
+                Some(ctx),
+            );
+            self.animator.start(
+                ky,
+                Track::new(f64::from(cur.1), f64::from(offset.1), dur, Ease::CubicOut),
+                Some(ctx),
+            );
+            self.reflow_current.insert(
+                id,
+                (
+                    self.animator.value(kx, f64::from(offset.0)) as f32,
+                    self.animator.value(ky, f64::from(offset.1)) as f32,
+                ),
+            );
+        }
+    }
+
+    fn reset_drag_reflow(&mut self, ctx: &WindowContext) {
+        if self.reflow_targets.is_empty() && self.reflow_current.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = self.reflow_current.keys().cloned().collect();
+        self.reflow_targets.clear();
+        let dur = self
+            .animations
+            .duration_ms(160.0, AnimationCategory::DragGhost);
+        for id in ids {
+            let cur = self.reflow_current.get(&id).copied().unwrap_or((0.0, 0.0));
+            let (kx, ky) = self.reflow_track_keys(&id);
+            self.animator.start(
+                kx,
+                Track::new(f64::from(cur.0), 0.0, dur, Ease::CubicOut),
+                Some(ctx),
+            );
+            self.animator.start(
+                ky,
+                Track::new(f64::from(cur.1), 0.0, dur, Ease::CubicOut),
+                Some(ctx),
+            );
+            let nx = self.animator.value(kx, 0.0) as f32;
+            let ny = self.animator.value(ky, 0.0) as f32;
+            if nx.abs() < 0.01 && ny.abs() < 0.01 {
+                self.reflow_current.remove(&id);
+            } else {
+                self.reflow_current.insert(id, (nx, ny));
+            }
+        }
+    }
+
+    fn update_page_flip(&mut self, turn: Option<Turn>, ctx: &WindowContext) {
+        let current_zone = self.active_drag.as_ref().and_then(|d| d.page_flip_zone);
+        match turn {
+            None => {
+                if let Some(drag) = self.active_drag.as_mut() {
+                    drag.page_flip_zone = None;
+                }
+                self.stop_page_flip_timer(ctx);
+            }
+            Some(t) if Some(t.zone) == current_zone => {
+                self.stop_page_flip_timer(ctx);
+            }
+            Some(t) => {
+                let already_pending = self
+                    .active_drag
+                    .as_ref()
+                    .is_some_and(|d| d.page_flip_pending == Some(t));
+                if already_pending {
+                    return;
+                }
+                self.stop_page_flip_timer(ctx);
+                ctx.set_timer(PAGE_FLIP_TIMER_ID, PAGE_FLIP_DELAY_MS);
+                if let Some(drag) = self.active_drag.as_mut() {
+                    drag.page_flip_pending = Some(t);
+                    drag.page_flip_timer_running = true;
+                }
+            }
+        }
+    }
+
+    fn stop_page_flip_timer(&mut self, ctx: &WindowContext) {
+        if let Some(drag) = self.active_drag.as_mut() {
+            if drag.page_flip_timer_running {
+                ctx.kill_timer(PAGE_FLIP_TIMER_ID);
+            }
+            drag.page_flip_timer_running = false;
+            drag.page_flip_pending = None;
+        }
+    }
+
+    fn on_page_flip_timer(&mut self, ctx: &WindowContext) {
+        ctx.kill_timer(PAGE_FLIP_TIMER_ID);
+        let turn = match self.active_drag.as_mut() {
+            Some(drag) => {
+                drag.page_flip_timer_running = false;
+                let t = drag.page_flip_pending.take();
+                if let Some(turn) = t {
+                    drag.page_flip_zone = Some(turn.zone);
+                }
+                t
+            }
+            None => None,
+        };
+        if let Some(t) = turn
+            && !self.is_closing
+        {
+            self.hide_drop_marker(ctx);
+            self.reflow_targets.clear();
+            self.reflow_current.clear();
+            self.go_to_page(t.page, false, ctx);
+        }
+    }
+
+    fn finish_drag(&mut self, commit: bool, ctx: &WindowContext) {
+        self.stop_page_flip_timer(ctx);
+        self.hide_drop_marker(ctx);
+        let Some(drag) = self.active_drag.take() else {
+            return;
+        };
+
+        let mut reordered = false;
+        if commit
+            && let Some(to) = drag.drop_index
+            && let Some(from) = self.folder.items.iter().position(|i| i.id == drag.item_id)
+            && from != to
+            && to < self.folder.items.len()
+        {
+            let (page_start, page_count) = self.page_slice();
+            let mut before_pos: HashMap<String, (f32, f32)> = HashMap::new();
+            for i in 0..page_count {
+                let id = &self.folder.items[page_start + i].id;
+                let cell = self.geometry.item_cell_design_rect(i);
+                let off = self.reflow_current.get(id).copied().unwrap_or((0.0, 0.0));
+                before_pos.insert(id.clone(), (cell.left + off.0, cell.top + off.1));
+            }
+
+            let moved = self.folder.items.remove(from);
+            self.folder.items.insert(to, moved);
+            if let Some(cb) = self.on_reorder.as_mut() {
+                cb(from, to);
+            }
+            reordered = true;
+
+            self.reflow_targets.clear();
+            self.reflow_current.clear();
+
+            let (new_start, new_count) = self.page_slice();
+            let glide_ids: Vec<(String, f32, f32)> = (0..new_count)
+                .filter_map(|i| {
+                    let id = &self.folder.items[new_start + i].id;
+                    if id == &drag.item_id {
+                        return None;
+                    }
+                    let old = before_pos.get(id)?;
+                    let new_cell = self.geometry.item_cell_design_rect(i);
+                    let dx = old.0 - new_cell.left;
+                    let dy = old.1 - new_cell.top;
+                    if dx.abs() < 0.5 && dy.abs() < 0.5 {
+                        return None;
+                    }
+                    Some((id.clone(), dx, dy))
+                })
+                .collect();
+            for (id, dx, dy) in glide_ids {
+                let (kx, ky) = self.reflow_track_keys(&id);
+                self.animator.glide(
+                    &self.animations,
+                    kx,
+                    f64::from(dx),
+                    260.0,
+                    AnimationCategory::DragGhost,
+                    Some(ctx),
+                );
+                self.animator.glide(
+                    &self.animations,
+                    ky,
+                    f64::from(dy),
+                    260.0,
+                    AnimationCategory::DragGhost,
+                    Some(ctx),
+                );
+                self.reflow_current.insert(
+                    id,
+                    (
+                        self.animator.value(kx, 0.0) as f32,
+                        self.animator.value(ky, 0.0) as f32,
+                    ),
+                );
+            }
+        }
+
+        if !reordered {
+            self.reset_drag_reflow(ctx);
+        }
+
+        if self.animations.should_animate(AnimationCategory::DragGhost) {
+            let (page_start, page_count) = self.page_slice();
+            let landing_local =
+                (0..page_count).find(|&i| self.folder.items[page_start + i].id == drag.item_id);
+            if let Some(local_idx) = landing_local {
+                let cell = self.geometry.item_cell_design_rect(local_idx);
+                let card = self.current_card_dips();
+                let fit = self.geometry.fit_scale;
+                let tx = card.left + cell.left * fit;
+                let ty = card.top + cell.top * fit;
+                let dur = self
+                    .animations
+                    .duration_ms(190.0, AnimationCategory::DragGhost);
+                self.animator.start(
+                    GHOST_X_TRACK_KEY,
+                    Track::new(
+                        f64::from(drag.ghost_x_dip),
+                        f64::from(tx),
+                        dur,
+                        Ease::CubicOut,
+                    ),
+                    Some(ctx),
+                );
+                self.animator.start(
+                    GHOST_Y_TRACK_KEY,
+                    Track::new(
+                        f64::from(drag.ghost_y_dip),
+                        f64::from(ty),
+                        dur,
+                        Ease::CubicOut,
+                    ),
+                    Some(ctx),
+                );
+                self.animator.start(
+                    GHOST_SCALE_TRACK_KEY,
+                    Track::new(f64::from(drag.ghost_scale), 1.0, dur, Ease::CubicOut),
+                    Some(ctx),
+                );
+                self.animator.start(
+                    GHOST_OPACITY_TRACK_KEY,
+                    Track::new(1.0, 0.0, dur, Ease::CubicOut),
+                    Some(ctx),
+                );
+                self.settling_ghost = Some(SettlingGhost {
+                    item: drag.item,
+                    x_dip: drag.ghost_x_dip,
+                    y_dip: drag.ghost_y_dip,
+                    scale: drag.ghost_scale,
+                    opacity: 1.0,
+                });
+            } else {
+                let dur = self
+                    .animations
+                    .duration_ms(140.0, AnimationCategory::DragGhost);
+                self.animator.set_immediate(
+                    GHOST_X_TRACK_KEY,
+                    f64::from(drag.ghost_x_dip),
+                    Some(ctx),
+                );
+                self.animator.set_immediate(
+                    GHOST_Y_TRACK_KEY,
+                    f64::from(drag.ghost_y_dip),
+                    Some(ctx),
+                );
+                self.animator.set_immediate(
+                    GHOST_SCALE_TRACK_KEY,
+                    f64::from(drag.ghost_scale),
+                    Some(ctx),
+                );
+                self.animator.start(
+                    GHOST_OPACITY_TRACK_KEY,
+                    Track::new(1.0, 0.0, dur, Ease::CubicOut),
+                    Some(ctx),
+                );
+                self.settling_ghost = Some(SettlingGhost {
+                    item: drag.item,
+                    x_dip: drag.ghost_x_dip,
+                    y_dip: drag.ghost_y_dip,
+                    scale: drag.ghost_scale,
+                    opacity: 1.0,
+                });
+            }
+        }
+        ctx.invalidate();
+    }
+
+    fn cancel_drag_immediately(&mut self, ctx: &WindowContext) {
+        self.drag_candidate = None;
+        if self.active_drag.is_some() {
+            ctx.release_capture();
+            self.stop_page_flip_timer(ctx);
+            self.active_drag = None;
+        }
+        self.settling_ghost = None;
+        self.reflow_targets.clear();
+        self.reflow_current.clear();
+    }
+
     /// Registers a callback invoked when the user chooses "Add items…" from
     /// the header "…" menu or card context menu.
     #[allow(dead_code)] // Wired in Phase 6 pickers and tests.
     pub fn with_on_add_items(mut self, callback: impl FnMut() + 'static) -> Self {
         self.on_add_items = Some(Box::new(callback));
+        self
+    }
+
+    /// Registers a callback invoked with `(from_index, to_index)` when the user
+    /// drops a dragged item onto a new position in the folder.
+    pub fn with_on_reorder(mut self, callback: impl FnMut(usize, usize) + 'static) -> Self {
+        self.on_reorder = Some(Box::new(callback));
         self
     }
 
@@ -808,6 +1482,9 @@ impl FolderPopup {
             pressed_item: self.pressed_item,
             focused_item: self.focused_item,
             item_press_scales: &self.item_press_scales,
+            drag_item_id: None,
+            drop_marker: None,
+            reflow_offsets: &self.reflow_current,
         };
         let _ = card.paint(canvas, card_rect, card_screen_px, |c, rect| {
             view.paint(c, rect);
@@ -826,6 +1503,7 @@ impl FolderPopup {
 
     /// Captures the backdrop on `anchor_px`'s monitor (when glass is allowed)
     /// and opens a topmost layered popup window ready for input.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         folder: FolderDef,
         grid: PopupGrid,
@@ -834,6 +1512,7 @@ impl FolderPopup {
         anchor_px: RectInt,
         on_close: impl FnMut() + 'static,
         on_item_click: impl FnMut(FolderItem) + 'static,
+        on_reorder: impl FnMut(usize, usize) + 'static,
     ) -> WinResult<LayeredWindow> {
         let (work_area, monitor_bounds, dpi_scale) = monitor_for_rect(anchor_px);
         let geometry = PopupGeometry::compute_for_stage(
@@ -867,7 +1546,8 @@ impl FolderPopup {
         let popup = Self::new(folder, geometry, appearance, snapshot)
             .with_stage_bounds(anchor_px, work_area, monitor_bounds)
             .with_animations(animations)
-            .with_callbacks(on_close, on_item_click);
+            .with_callbacks(on_close, on_item_click)
+            .with_on_reorder(on_reorder);
         let options = WindowOptions {
             title: &title,
             x: geometry.window_x,
@@ -1202,6 +1882,35 @@ impl WindowHandler for FolderPopup {
         let (page_start, page_count) = self.page_slice();
         let (win_w, win_h) = canvas.size_dips();
         let full_bounds = Rect::from_xywh(0.0, 0.0, win_w, win_h);
+        let drag_item_id = self.active_drag.as_ref().map(|d| d.item_id.as_str());
+        let drop_marker = self.active_drag.as_ref().and_then(|d| {
+            (d.marker_visible && d.marker_opacity > 0.001).then_some(DropMarkerView {
+                x: d.marker_x,
+                y: d.marker_y,
+                width: PopupMetrics::CELL_WIDTH as f32 - 20.0,
+                height: PopupMetrics::CELL_HEIGHT as f32 - 4.0,
+                opacity: d.marker_opacity,
+            })
+        });
+        let ghost_view = self
+            .active_drag
+            .as_ref()
+            .map(|d| GhostView {
+                item: &d.item,
+                x_dip: d.ghost_x_dip,
+                y_dip: d.ghost_y_dip,
+                scale: d.ghost_scale,
+                opacity: 1.0,
+            })
+            .or_else(|| {
+                self.settling_ghost.as_ref().map(|s| GhostView {
+                    item: &s.item,
+                    x_dip: s.x_dip,
+                    y_dip: s.y_dip,
+                    scale: s.scale,
+                    opacity: s.opacity,
+                })
+            });
         // Split borrow so `self.card.paint` can invoke our content painter.
         let card = &mut self.card;
         let view = PopupContentView {
@@ -1231,6 +1940,9 @@ impl WindowHandler for FolderPopup {
             pressed_item: self.pressed_item,
             focused_item: self.focused_item,
             item_press_scales: &self.item_press_scales,
+            drag_item_id,
+            drop_marker,
+            reflow_offsets: &self.reflow_current,
         };
         let mut draw_card = |c: &mut Canvas<'_>| {
             if (card_scale - 1.0).abs() > 0.001 {
@@ -1246,6 +1958,9 @@ impl WindowHandler for FolderPopup {
                 let _ = card.paint(c, card_rect, card_screen_px, |cc, rect| {
                     view.paint(cc, rect);
                 });
+            }
+            if let Some(ref ghost) = ghost_view {
+                view.paint_drag_ghost(c, ghost);
             }
         };
         if card_opacity < 0.999 {
@@ -1276,6 +1991,22 @@ impl WindowHandler for FolderPopup {
     }
 
     fn mouse_move(&mut self, ctx: &WindowContext, x: f32, y: f32) {
+        if self.active_drag.is_some() {
+            self.update_drag_move(x, y, ctx);
+            return;
+        }
+        if let Some((idx, down_x, down_y)) = self.drag_candidate
+            && ((x - down_x).abs() >= DRAG_THRESHOLD_DIP
+                || (y - down_y).abs() >= DRAG_THRESHOLD_DIP)
+        {
+            self.drag_candidate = None;
+            if let Some(pressed) = self.pressed_item.take() {
+                self.set_item_press_scale(pressed, false, ctx);
+            }
+            self.hovered_item = None;
+            self.begin_drag(idx, down_x, down_y, x, y, ctx);
+            return;
+        }
         let (in_header, new_header, new_item, new_dot) = match self.geometry.dip_to_design(x, y) {
             Some((dx, dy)) => {
                 let in_header = dy >= 0.0 && dy < PopupMetrics::HEADER_HEIGHT as f32;
@@ -1341,6 +2072,7 @@ impl WindowHandler for FolderPopup {
                 ctx.invalidate();
             } else if let Some(idx) = self.hit_item(dx, dy) {
                 self.pressed_item = Some(idx);
+                self.drag_candidate = Some((idx, x, y));
                 self.set_item_press_scale(idx, true, ctx);
             }
         }
@@ -1349,6 +2081,14 @@ impl WindowHandler for FolderPopup {
     fn mouse_up(&mut self, ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
         if self.is_closing {
             return;
+        }
+        if button == MouseButton::Left {
+            self.drag_candidate = None;
+            if self.active_drag.is_some() {
+                ctx.release_capture();
+                self.finish_drag(true, ctx);
+                return;
+            }
         }
         if button == MouseButton::Right {
             if let Some((dx, dy)) = self.geometry.dip_to_design(x, y)
@@ -1472,12 +2212,26 @@ impl WindowHandler for FolderPopup {
             return;
         }
         match vk {
-            VK_ESCAPE => self.dismiss(ctx),
+            VK_ESCAPE => {
+                if self.active_drag.is_some() {
+                    ctx.release_capture();
+                    self.finish_drag(false, ctx);
+                } else {
+                    self.dismiss(ctx);
+                }
+            }
             VK_LEFT | VK_PRIOR => self.go_to_page(self.current_page - 1, true, ctx),
             VK_RIGHT | VK_NEXT => self.go_to_page(self.current_page + 1, true, ctx),
             VK_HOME => self.go_to_page(0, true, ctx),
             VK_END => self.go_to_page(self.total_pages() - 1, true, ctx),
             _ => {}
+        }
+    }
+
+    fn capture_changed(&mut self, ctx: &WindowContext) {
+        self.drag_candidate = None;
+        if self.active_drag.is_some() {
+            self.finish_drag(false, ctx);
         }
     }
 
@@ -1488,6 +2242,10 @@ impl WindowHandler for FolderPopup {
     }
 
     fn timer(&mut self, ctx: &WindowContext, id: usize) {
+        if id == PAGE_FLIP_TIMER_ID {
+            self.on_page_flip_timer(ctx);
+            return;
+        }
         if id == ANIM_TIMER_ID && self.animator.tick(f64::from(ANIM_TICK_MS), Some(ctx)) {
             self.more_opacity = self.animator.value(
                 MORE_BTN_TRACK_KEY,
@@ -1516,6 +2274,54 @@ impl WindowHandler for FolderPopup {
                     self.item_press_scales.remove(&slot);
                 } else {
                     self.item_press_scales.insert(slot, val);
+                }
+            }
+            if let Some(drag) = self.active_drag.as_mut() {
+                drag.ghost_scale = self
+                    .animator
+                    .value(GHOST_SCALE_TRACK_KEY, DRAG_GHOST_LIFT_SCALE)
+                    as f32;
+                drag.marker_x = self
+                    .animator
+                    .value(MARKER_X_TRACK_KEY, f64::from(drag.marker_x))
+                    as f32;
+                drag.marker_y = self
+                    .animator
+                    .value(MARKER_Y_TRACK_KEY, f64::from(drag.marker_y))
+                    as f32;
+                drag.marker_opacity = self
+                    .animator
+                    .value(MARKER_OPACITY_TRACK_KEY, f64::from(drag.marker_opacity))
+                    as f32;
+            }
+            if let Some(ghost) = self.settling_ghost.as_mut() {
+                ghost.x_dip = self
+                    .animator
+                    .value(GHOST_X_TRACK_KEY, f64::from(ghost.x_dip))
+                    as f32;
+                ghost.y_dip = self
+                    .animator
+                    .value(GHOST_Y_TRACK_KEY, f64::from(ghost.y_dip))
+                    as f32;
+                ghost.scale = self.animator.value(GHOST_SCALE_TRACK_KEY, 1.0) as f32;
+                ghost.opacity = self.animator.value(GHOST_OPACITY_TRACK_KEY, 0.0) as f32;
+                if ghost.opacity <= 0.005 {
+                    self.settling_ghost = None;
+                }
+            }
+            let reflow_ids: Vec<String> = self.reflow_current.keys().cloned().collect();
+            for id in reflow_ids {
+                if let Some(&slot) = self.reflow_track_slots.get(&id) {
+                    let kx = REFLOW_TRACK_BASE + slot * 2;
+                    let ky = REFLOW_TRACK_BASE + slot * 2 + 1;
+                    let nx = self.animator.value(kx, 0.0) as f32;
+                    let ny = self.animator.value(ky, 0.0) as f32;
+                    if nx.abs() < 0.05 && ny.abs() < 0.05 && !self.reflow_targets.contains_key(&id)
+                    {
+                        self.reflow_current.remove(&id);
+                    } else {
+                        self.reflow_current.insert(id, (nx, ny));
+                    }
                 }
             }
             ctx.invalidate();
@@ -1555,6 +2361,9 @@ struct PopupContentView<'a> {
     pressed_item: Option<usize>,
     focused_item: Option<usize>,
     item_press_scales: &'a HashMap<usize, f32>,
+    drag_item_id: Option<&'a str>,
+    drop_marker: Option<DropMarkerView>,
+    reflow_offsets: &'a HashMap<String, (f32, f32)>,
 }
 
 impl PopupContentView<'_> {
@@ -1704,6 +2513,23 @@ impl PopupContentView<'_> {
 
         let grid_clip = self.geometry.grid_host_design_rect();
         let draw_grid = |c: &mut Canvas<'_>| {
+            if let Some(marker) = self.drop_marker {
+                let m_rect = Rect::from_xywh(marker.x, marker.y, marker.width, marker.height);
+                c.fill_rounded_rect(
+                    m_rect,
+                    24.0,
+                    Color::from_rgba8(255, 255, 255, 0x22)
+                        .with_alpha((0x22 as f32 / 255.0) * marker.opacity),
+                );
+                c.draw_rounded_rect(
+                    m_rect,
+                    24.0,
+                    Color::from_rgba8(255, 255, 255, 0xB0)
+                        .with_alpha((0xB0 as f32 / 255.0) * marker.opacity),
+                    2.0,
+                );
+            }
+
             let icon_size = self.appearance.icon_size as f32;
             let low_res_size = self.appearance.low_resolution_icon_size as f32;
             let label_style = TextStyle::body(20.0, Color::WHITE)
@@ -1716,83 +2542,63 @@ impl PopupContentView<'_> {
                 let Some(item) = self.folder.items.get(self.page_start + local_idx) else {
                     break;
                 };
+                if self.drag_item_id == Some(item.id.as_str()) {
+                    continue;
+                }
                 let cell = self.geometry.item_cell_design_rect(local_idx);
-                let plate = Rect::new(
-                    cell.left + 10.0,
-                    cell.top,
-                    cell.right - 10.0,
-                    cell.bottom - 4.0,
-                );
-
-                if self.pressed_item == Some(local_idx) {
-                    c.fill_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x1A));
-                    c.draw_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x52), 1.0);
-                } else if self.hovered_item == Some(local_idx)
-                    || self.focused_item == Some(local_idx)
-                {
-                    c.fill_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x2E));
-                    c.draw_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x52), 1.0);
-                }
-
-                let icon_left = cell.left + (cell.width() - icon_size) / 2.0;
-                let icon_top = cell.top + 10.0;
-                let icon_host = Rect::from_xywh(icon_left, icon_top, icon_size, icon_size);
-                let press_scale = self
-                    .item_press_scales
-                    .get(&local_idx)
+                let (rx, ry) = self
+                    .reflow_offsets
+                    .get(&item.id)
                     .copied()
-                    .unwrap_or(1.0);
-                let draw_icon = |ic: &mut Canvas<'_>| {
-                    if let Some(icon) = self.icons.get(&item.id) {
-                        if icon.is_low_res {
-                            paint_icon_tile_backdrop(ic, icon_host);
-                            let inset = (icon_size - low_res_size) / 2.0;
-                            let small = Rect::from_xywh(
-                                icon_host.left + inset,
-                                icon_host.top + inset,
-                                low_res_size,
-                                low_res_size,
-                            );
-                            ic.draw_bgra_bitmap(
-                                &icon.pixels,
-                                icon.width,
-                                icon.height,
-                                icon.width * 4,
-                                small,
-                                None,
-                                1.0,
-                            );
-                        } else {
-                            ic.draw_bgra_bitmap(
-                                &icon.pixels,
-                                icon.width,
-                                icon.height,
-                                icon.width * 4,
-                                icon_host,
-                                None,
-                                1.0,
-                            );
-                        }
-                    } else {
-                        self.paint_generic_icon(ic, icon_host, item.item_type);
-                    }
-                };
-                if (press_scale - 1.0).abs() > 0.001 {
-                    let cx = (icon_host.left + icon_host.right) * 0.5;
-                    let cy = (icon_host.top + icon_host.bottom) * 0.5;
-                    let xform = Transform2D::translate(-cx, -cy)
-                        .then(Transform2D::scale(press_scale, press_scale))
-                        .then(Transform2D::translate(cx, cy));
-                    c.with_transform(xform, draw_icon);
-                } else {
-                    draw_icon(c);
-                }
+                    .unwrap_or((0.0, 0.0));
+                let draw_cell = |cc: &mut Canvas<'_>| {
+                    let plate = Rect::new(
+                        cell.left + 10.0,
+                        cell.top,
+                        cell.right - 10.0,
+                        cell.bottom - 4.0,
+                    );
 
-                let label_left = cell.left + (cell.width() - LABEL_WIDTH) / 2.0;
-                let label_top = icon_top + icon_size + 9.0;
-                let label_rect =
-                    Rect::from_xywh(label_left, label_top, LABEL_WIDTH, LABEL_LINE_HEIGHT * 2.0);
-                c.draw_text(&item.display_name, label_rect, &label_style);
+                    if self.pressed_item == Some(local_idx) {
+                        cc.fill_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x1A));
+                        cc.draw_rounded_rect(
+                            plate,
+                            24.0,
+                            Color::from_rgba8(255, 255, 255, 0x52),
+                            1.0,
+                        );
+                    } else if self.hovered_item == Some(local_idx)
+                        || self.focused_item == Some(local_idx)
+                    {
+                        cc.fill_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x2E));
+                        cc.draw_rounded_rect(
+                            plate,
+                            24.0,
+                            Color::from_rgba8(255, 255, 255, 0x52),
+                            1.0,
+                        );
+                    }
+
+                    let press_scale = self
+                        .item_press_scales
+                        .get(&local_idx)
+                        .copied()
+                        .unwrap_or(1.0);
+                    self.paint_item_content(
+                        cc,
+                        item,
+                        cell,
+                        icon_size,
+                        low_res_size,
+                        press_scale,
+                        &label_style,
+                    );
+                };
+                if rx.abs() > 0.01 || ry.abs() > 0.01 {
+                    c.with_transform(Transform2D::translate(rx, ry), draw_cell);
+                } else {
+                    draw_cell(c);
+                }
             }
         };
 
@@ -1810,6 +2616,132 @@ impl PopupContentView<'_> {
                 draw_shifted(clipped);
             }
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_item_content(
+        &self,
+        canvas: &mut Canvas<'_>,
+        item: &FolderItem,
+        cell: Rect,
+        icon_size: f32,
+        low_res_size: f32,
+        press_scale: f32,
+        label_style: &TextStyle,
+    ) {
+        let icon_left = cell.left + (cell.width() - icon_size) / 2.0;
+        let icon_top = cell.top + 10.0;
+        let icon_host = Rect::from_xywh(icon_left, icon_top, icon_size, icon_size);
+        let draw_icon = |ic: &mut Canvas<'_>| {
+            if let Some(icon) = self.icons.get(&item.id) {
+                if icon.is_low_res {
+                    paint_icon_tile_backdrop(ic, icon_host);
+                    let inset = (icon_size - low_res_size) / 2.0;
+                    let small = Rect::from_xywh(
+                        icon_host.left + inset,
+                        icon_host.top + inset,
+                        low_res_size,
+                        low_res_size,
+                    );
+                    ic.draw_bgra_bitmap(
+                        &icon.pixels,
+                        icon.width,
+                        icon.height,
+                        icon.width * 4,
+                        small,
+                        None,
+                        1.0,
+                    );
+                } else {
+                    ic.draw_bgra_bitmap(
+                        &icon.pixels,
+                        icon.width,
+                        icon.height,
+                        icon.width * 4,
+                        icon_host,
+                        None,
+                        1.0,
+                    );
+                }
+            } else {
+                self.paint_generic_icon(ic, icon_host, item.item_type);
+            }
+        };
+        if (press_scale - 1.0).abs() > 0.001 {
+            let cx = (icon_host.left + icon_host.right) * 0.5;
+            let cy = (icon_host.top + icon_host.bottom) * 0.5;
+            let xform = Transform2D::translate(-cx, -cy)
+                .then(Transform2D::scale(press_scale, press_scale))
+                .then(Transform2D::translate(cx, cy));
+            canvas.with_transform(xform, draw_icon);
+        } else {
+            draw_icon(canvas);
+        }
+
+        let label_left = cell.left + (cell.width() - LABEL_WIDTH) / 2.0;
+        let label_top = icon_top + icon_size + 9.0;
+        let label_rect =
+            Rect::from_xywh(label_left, label_top, LABEL_WIDTH, LABEL_LINE_HEIGHT * 2.0);
+        canvas.draw_text(&item.display_name, label_rect, label_style);
+    }
+
+    fn paint_drag_ghost(&self, canvas: &mut Canvas<'_>, ghost: &GhostView<'_>) {
+        if ghost.opacity <= 0.005 {
+            return;
+        }
+        let fit = self.geometry.fit_scale;
+        let w = PopupMetrics::CELL_WIDTH as f32;
+        let h = PopupMetrics::CELL_HEIGHT as f32;
+        let cell = Rect::from_xywh(0.0, 0.0, w, h);
+        let icon_size = self.appearance.icon_size as f32;
+        let low_res_size = self.appearance.low_resolution_icon_size as f32;
+        let label_style = TextStyle::body(20.0, Color::WHITE)
+            .with_align(TextAlign::Center)
+            .with_wrap(true)
+            .with_line_height(Some(LABEL_LINE_HEIGHT))
+            .with_shadow_opacity(0.55);
+
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let scale = fit * ghost.scale;
+        let xform = Transform2D::translate(-cx, -cy)
+            .then(Transform2D::scale(scale, scale))
+            .then(Transform2D::translate(
+                ghost.x_dip + cx * fit,
+                ghost.y_dip + cy * fit,
+            ));
+        let (win_w, win_h) = canvas.size_dips();
+        let draw_body = |c: &mut Canvas<'_>| {
+            c.with_transform(xform, |gc| {
+                let shadow_rect = Rect::from_xywh(10.0, 9.0, w - 20.0, h - 4.0);
+                gc.fill_rounded_rect(
+                    shadow_rect,
+                    24.0,
+                    Color::from_rgb8(0x02, 0x0A, 0x24).with_alpha(0.32),
+                );
+                let plate = Rect::from_xywh(10.0, 0.0, w - 20.0, h - 4.0);
+                gc.fill_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x24));
+                gc.draw_rounded_rect(plate, 24.0, Color::from_rgba8(255, 255, 255, 0x52), 1.0);
+                self.paint_item_content(
+                    gc,
+                    ghost.item,
+                    cell,
+                    icon_size,
+                    low_res_size,
+                    1.0,
+                    &label_style,
+                );
+            });
+        };
+        if ghost.opacity < 0.999 {
+            canvas.with_opacity_layer(
+                ghost.opacity,
+                Rect::from_xywh(0.0, 0.0, win_w, win_h),
+                draw_body,
+            );
+        } else {
+            draw_body(canvas);
+        }
     }
 
     fn paint_generic_icon(&self, canvas: &mut Canvas<'_>, host: Rect, kind: FolderItemType) {
@@ -2402,5 +3334,123 @@ mod tests {
             send_message(hwnd, WM_TIMER, WPARAM(ANIM_TIMER_ID), LPARAM(0));
         }
         assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drag_to_reorder_reflows_siblings_flips_pages_and_commits_order() {
+        use std::sync::Mutex;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEMOVE, WM_TIMER};
+
+        let mut folder = work_folder();
+        folder.items.clear();
+        for i in 0..12 {
+            folder.items.push(FolderItem {
+                id: format!("it-{i}"),
+                display_name: format!("App {i}"),
+                target_path: format!("app{i}.exe"),
+                ..Default::default()
+            });
+        }
+        let work_area = RectInt::new(0, 0, 1920, 1040);
+        let mon = RectInt::new(0, 0, 1920, 1080);
+        let anchor = RectInt::new(120, 120, 146, 126);
+        let geom = PopupGeometry::compute_for_stage(
+            folder.items.len(),
+            PopupGrid::DEFAULT,
+            false,
+            anchor,
+            work_area,
+            mon,
+            1.0,
+        );
+        let reorders = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let reorders_cb = Arc::clone(&reorders);
+        let anim = AnimationSettings {
+            global_enabled: false,
+            ..Default::default()
+        };
+        let popup = FolderPopup::new(folder, geom, GlassAppearance::default(), None)
+            .with_stage_bounds(anchor, work_area, mon)
+            .with_animations(anim)
+            .with_on_reorder(move |from, to| reorders_cb.lock().unwrap().push((from, to)));
+
+        let mut opts = WindowOptions::new(
+            "popup-drag-test",
+            20_000,
+            20_000,
+            geom.window_width_dips,
+            geom.window_height_dips,
+        );
+        opts.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = LayeredWindow::new(opts, popup).unwrap();
+        let hwnd = window.hwnd();
+        let scale = window.dpi() as f32 / 96.0;
+
+        let cell_center_px = |local: usize| -> (i32, i32) {
+            let cell = geom.item_cell_design_rect(local);
+            let x = ((geom.card_dips.left + (cell.left + cell.right) * 0.5 * geom.fit_scale)
+                * scale)
+                .round() as i32;
+            let y = ((geom.card_dips.top + (cell.top + cell.bottom) * 0.5 * geom.fit_scale) * scale)
+                .round() as i32;
+            (x, y)
+        };
+
+        // Press item 0 and drag it over item 2 (same page).
+        let (x0, y0) = cell_center_px(0);
+        let (x2, y2) = cell_center_px(2);
+        send_message(hwnd, WM_LBUTTONDOWN, WPARAM(0), pack_xy(x0, y0));
+        send_message(hwnd, WM_MOUSEMOVE, WPARAM(0), pack_xy(x2, y2));
+        assert!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.is_dragging())
+                .unwrap()
+        );
+        let (rx, ry) = window
+            .with_handler::<FolderPopup, _>(|p| p.reflow_offset_for("it-1"))
+            .unwrap();
+        assert!((rx + PopupMetrics::CELL_WIDTH as f32).abs() < 1.0);
+        assert!(ry.abs() < 1.0);
+
+        // Drop onto cell 2: it-0 moves from index 0 to index 2.
+        send_message(hwnd, WM_LBUTTONUP, WPARAM(0), pack_xy(x2, y2));
+        assert!(
+            !window
+                .with_handler::<FolderPopup, _>(|p| p.is_dragging())
+                .unwrap()
+        );
+        assert_eq!(*reorders.lock().unwrap(), vec![(0, 2)]);
+        let ids = window
+            .with_handler::<FolderPopup, _>(|p| p.item_ids())
+            .unwrap();
+        assert_eq!(&ids[..4], &["it-1", "it-2", "it-0", "it-3"]);
+
+        // Drag it-1 to the right edge of the grid to arm page-flip, fire the timer,
+        // and verify it flips to page 1 without losing the drag, then drop on cell 0 (global 8).
+        let grid_rect = geom.grid_host_design_rect();
+        let right_edge_x = ((geom.card_dips.left + (grid_rect.right - 10.0) * geom.fit_scale)
+            * scale)
+            .round() as i32;
+        let mid_grid_y = ((geom.card_dips.top
+            + (grid_rect.top + grid_rect.bottom) * 0.5 * geom.fit_scale)
+            * scale)
+            .round() as i32;
+        send_message(hwnd, WM_LBUTTONDOWN, WPARAM(0), pack_xy(x0, y0));
+        send_message(
+            hwnd,
+            WM_MOUSEMOVE,
+            WPARAM(0),
+            pack_xy(right_edge_x, mid_grid_y),
+        );
+        send_message(hwnd, WM_TIMER, WPARAM(PAGE_FLIP_TIMER_ID), LPARAM(0));
+        assert_eq!(
+            window
+                .with_handler::<FolderPopup, _>(|p| p.current_page())
+                .unwrap(),
+            1
+        );
+        send_message(hwnd, WM_MOUSEMOVE, WPARAM(0), pack_xy(x0, y0));
+        send_message(hwnd, WM_LBUTTONUP, WPARAM(0), pack_xy(x0, y0));
+        assert_eq!(*reorders.lock().unwrap(), vec![(0, 2), (0, 8)]);
     }
 }

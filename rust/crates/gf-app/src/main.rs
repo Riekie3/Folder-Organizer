@@ -90,6 +90,7 @@ const WM_APP_TILE_FILES_DROPPED: u32 = WM_APP + 0x1C;
 const WM_APP_TILE_DRAG_MOVE: u32 = WM_APP + 0x1D;
 const WM_APP_TILE_DRAG_END: u32 = WM_APP + 0x1E;
 const WM_APP_TILE_CONTEXT_MENU: u32 = WM_APP + 0x1F;
+const WM_APP_POPUP_REORDER: u32 = WM_APP + 0x20;
 
 const MENU_CMD_OPEN: u32 = 1;
 const MENU_CMD_SIZE_SMALL: u32 = 10;
@@ -100,6 +101,7 @@ const MENU_CMD_MOVE_MONITOR_BASE: u32 = 1000;
 
 type PendingDrops = Arc<Mutex<Vec<(usize, Vec<PathBuf>)>>>;
 type PendingTilePoint = Arc<Mutex<Option<(usize, i32, i32)>>>;
+type PendingReorders = Arc<Mutex<Vec<(String, usize, usize)>>>;
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -272,6 +274,7 @@ fn run_ui(
     let pending_drag_move: PendingTilePoint = Arc::new(Mutex::new(None));
     let pending_drag_end: PendingTilePoint = Arc::new(Mutex::new(None));
     let pending_context_menu: PendingTilePoint = Arc::new(Mutex::new(None));
+    let pending_reorders: PendingReorders = Arc::new(Mutex::new(Vec::new()));
 
     let layout_path = paths
         .base_app_data_dir()
@@ -372,6 +375,9 @@ fn run_ui(
                 rect.bottom - rect.top,
             );
             let close_hwnd = dispatch_hwnd;
+            let reorder_hwnd = dispatch_hwnd;
+            let reorder_folder_id = folder.id.clone();
+            let reorder_queue = Arc::clone(&pending_reorders);
             match FolderPopup::open(
                 folder.clone(),
                 grid,
@@ -383,6 +389,12 @@ fn run_ui(
                 },
                 |item| {
                     ShellLauncher::launch_item(&item);
+                },
+                move |from, to| {
+                    if let Ok(mut guard) = reorder_queue.lock() {
+                        guard.push((reorder_folder_id.clone(), from, to));
+                    }
+                    let _ = post_message(reorder_hwnd, WM_APP_POPUP_REORDER, WPARAM(0), LPARAM(0));
                 },
             ) {
                 Ok(popup_window) => {
@@ -449,6 +461,19 @@ fn run_ui(
                 set_tile_open(&tile_surfaces, open_idx, false);
                 last_popup_closed = Some((wparam.0, Instant::now()));
                 log.log_info("Closed prototype popup");
+            }
+        }
+        WM_APP_POPUP_REORDER => {
+            let batch: Vec<(String, usize, usize)> = pending_reorders
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            for (folder_id, from, to) in batch {
+                if folder_manager.reorder_item(&folder_id, from, to) {
+                    log.log_info(&format!(
+                        "Reordered item in folder '{folder_id}' from {from} to {to}"
+                    ));
+                }
             }
         }
         WM_APP_TILE_DROP_ENTER => {
