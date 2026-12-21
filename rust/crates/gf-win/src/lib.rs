@@ -9,6 +9,7 @@ pub mod clock;
 pub mod com;
 pub mod desktop;
 pub mod drop_target;
+pub mod http;
 pub mod ime;
 pub mod message_window;
 pub mod monitors;

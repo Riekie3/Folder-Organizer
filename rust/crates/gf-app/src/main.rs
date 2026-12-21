@@ -27,6 +27,7 @@ mod samples;
 mod settings;
 mod tile;
 mod tray;
+mod updater;
 mod wallpaper;
 
 use std::path::{Path, PathBuf};
@@ -102,6 +103,7 @@ use tray::{
     TRAY_CMD_ABOUT, TRAY_CMD_EXIT, TRAY_CMD_NEW_FOLDER, TRAY_CMD_RECOVER_NOW, TRAY_CMD_SETTINGS,
     TRAY_CMD_TOGGLE_HIDE, TRAY_CMD_TOGGLE_PAUSE, build_tray_menu,
 };
+use updater::{UPDATE_FIRST_CHECK_MS, UPDATE_INTERVAL_MS, UPDATE_TIMER_ID, UpdateController};
 use wallpaper::{BACKDROP_REFRESH_DELAY_MS, BACKDROP_REFRESH_TIMER_ID, WallpaperService};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -136,6 +138,7 @@ const WM_APP_SETTINGS_EVENT: u32 = WM_APP + 0x26;
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 0x27;
 const WM_APP_IPC_COMMAND: u32 = WM_APP + 0x28;
 const WM_APP_IPC_EXIT: u32 = WM_APP + 0x29;
+const WM_APP_UPDATE_RESULT: u32 = WM_APP + 0x2A;
 
 const MEMORY_TRIM_TIMER_ID: usize = 0x4746_0301;
 const MEMORY_TRIM_DELAY_MS: u32 = 5_000;
@@ -484,6 +487,8 @@ fn run_ui(
         watcher.watch(desktop.progman);
     }
     let mut recovery = ExplorerRecoveryDriver::new(Arc::clone(&log), Some(dispatch_hwnd), None);
+    let mut update_controller = UpdateController::new();
+    set_timer(dispatch_hwnd, UPDATE_TIMER_ID, UPDATE_FIRST_CHECK_MS);
     let mut tray_icon = match TrayIcon::new(dispatch_hwnd, 1, APP_ICO_BYTES) {
         Ok(icon) => Some(icon),
         Err(err) => {
@@ -2320,16 +2325,7 @@ fn run_ui(
                         }
                     }
                     SettingsEvent::CheckUpdates => {
-                        let owner = active_settings.as_ref().map(SettingsWindow::hwnd);
-                        GlassMessageBox::show(
-                            owner,
-                            &appearance_service,
-                            &GlassMessageBoxOptions::new(
-                                "Check for updates",
-                                "Online update checking will be wired in R9.2.",
-                            )
-                            .with_kind(GlassMessageKind::Info),
-                        );
+                        update_controller.start_check(true, dispatch_hwnd, WM_APP_UPDATE_RESULT);
                     }
                     SettingsEvent::OpenUrl(url) => {
                         let req = LaunchRequest {
@@ -2533,6 +2529,16 @@ fn run_ui(
                 LPARAM(0),
             );
         }
+        WM_APP_UPDATE_RESULT => {
+            let owner = active_settings.as_ref().map(SettingsWindow::hwnd);
+            update_controller.handle_result(
+                owner,
+                &appearance_service,
+                paths.is_portable(),
+                &paths.updates_dir(),
+                &log,
+            );
+        }
         WM_APP_SHELL_LOST => {
             if let Some(old) = active_popup.take() {
                 set_tile_open(&tile_surfaces, old.tile_index, false);
@@ -2605,6 +2611,12 @@ fn run_ui(
             icon_cache.trim_memory_cache();
             let _ = trim_working_set();
         }
+        WM_TIMER if wparam.0 == UPDATE_TIMER_ID => {
+            set_timer(dispatch_hwnd, UPDATE_TIMER_ID, UPDATE_INTERVAL_MS);
+            if settings.check_for_updates {
+                update_controller.start_check(false, dispatch_hwnd, WM_APP_UPDATE_RESULT);
+            }
+        }
         WM_TIMER if wparam.0 == TILE_SETTLE_TIMER_ID => {
             if let Some(ref mut settle) = active_settle
                 && let Some(finished_index) = settle.step(&tile_surfaces, host.as_ref())
@@ -2625,6 +2637,7 @@ fn run_ui(
     drop(active_settle);
     kill_timer(dispatch_hwnd, BACKDROP_REFRESH_TIMER_ID);
     kill_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID);
+    kill_timer(dispatch_hwnd, UPDATE_TIMER_ID);
     monitor_service.dispose();
     recovery.dispose();
     if let Some(w) = active_settings.take()
