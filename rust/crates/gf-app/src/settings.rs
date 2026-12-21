@@ -1512,7 +1512,7 @@ fn build_settings_root(
     let mut nav_list = Stack::vertical().with_spacing(2.0);
     for page in SettingsPage::ALL {
         let on_sel = Rc::clone(&cb.on_select_page);
-        let item = NavItem::new(page.nav_label(), page.icon(), model.active_page == page)
+        let item = NavItem::new(page.icon(), page.nav_label(), model.active_page == page)
             .with_on_select(move || on_sel(page));
         nav_list.push(Box::new(item));
     }

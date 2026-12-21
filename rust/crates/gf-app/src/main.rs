@@ -203,7 +203,7 @@ fn run() -> u8 {
             eprintln!("GlassFolders: COM apartment initialisation failed");
             return 1;
         };
-        return match samples::render_gate_a_samples(dir) {
+        return match samples::render_all_samples(dir) {
             Ok(()) => 0,
             Err(message) => {
                 eprintln!("GlassFolders: {message}");
