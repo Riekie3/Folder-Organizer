@@ -266,7 +266,7 @@ impl TrayIcon {
         let mut nid = self.base_nid();
         nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = self.hicon;
-        fill_tip(&mut nid.szTip, self.tooltip());
+        fill_tip(&mut nid.szTip, &self.tooltip());
         // SAFETY: updates our registered tray icon with the new handle and tooltip.
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
@@ -284,11 +284,11 @@ impl TrayIcon {
         self.add_icon();
     }
 
-    fn tooltip(&self) -> &'static str {
+    fn tooltip(&self) -> String {
         if self.paused {
-            "GlassFolders (Paused)"
+            format!("{} (Paused)", gf_core::identity::TRAY_TOOLTIP)
         } else {
-            "GlassFolders"
+            gf_core::identity::TRAY_TOOLTIP.to_owned()
         }
     }
 
@@ -306,7 +306,7 @@ impl TrayIcon {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_CALLBACK;
         nid.hIcon = self.hicon;
-        fill_tip(&mut nid.szTip, self.tooltip());
+        fill_tip(&mut nid.szTip, &self.tooltip());
         // SAFETY: adds our notification icon to the shell tray.
         self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
     }

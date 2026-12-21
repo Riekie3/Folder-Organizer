@@ -76,6 +76,9 @@ use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
 use gf_win::shell::shortcut::ShellShortcutResolver;
 use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
+use gf_win::single_instance::{
+    CMD_SHOW_SETTINGS, SingleInstanceGuard, SingleInstanceNames, send_command,
+};
 use gf_win::tray::{
     TrayIcon, WM_TRAY_CALLBACK, cursor_screen_pos, set_foreground as set_tray_foreground,
 };
@@ -128,6 +131,8 @@ const WM_APP_POPUP_ADD_ITEMS: u32 = WM_APP + 0x24;
 const WM_APP_POPUP_ITEM_ACTION: u32 = WM_APP + 0x25;
 const WM_APP_SETTINGS_EVENT: u32 = WM_APP + 0x26;
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 0x27;
+const WM_APP_IPC_COMMAND: u32 = WM_APP + 0x28;
+const WM_APP_IPC_EXIT: u32 = WM_APP + 0x29;
 
 const MENU_CMD_OPEN: u32 = 1;
 const MENU_CMD_RENAME: u32 = 2;
@@ -316,6 +321,44 @@ fn run_ui(
         .map_err(|error| format!("OLE apartment initialisation failed: {error}"))?;
     let window = MessageWindow::create()
         .map_err(|error| format!("Could not create the hidden message window: {error}"))?;
+    let dispatch_hwnd = window.hwnd();
+
+    let ipc_commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ipc_cmd_q = Arc::clone(&ipc_commands);
+    let ipc_hwnd_raw = dispatch_hwnd.0 as usize;
+    let ipc_exit_hwnd_raw = dispatch_hwnd.0 as usize;
+    let single_instance = match SingleInstanceGuard::acquire(
+        SingleInstanceNames::current_identity(),
+        move |cmd| {
+            if let Ok(mut q) = ipc_cmd_q.lock() {
+                q.push(cmd);
+            }
+            let target = HWND(ipc_hwnd_raw as *mut core::ffi::c_void);
+            let _ = post_message(target, WM_APP_IPC_COMMAND, WPARAM(0), LPARAM(0));
+        },
+        move || {
+            let target = HWND(ipc_exit_hwnd_raw as *mut core::ffi::c_void);
+            let _ = post_message(target, WM_APP_IPC_EXIT, WPARAM(0), LPARAM(0));
+        },
+    ) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            let sent = send_command(gf_core::identity::IPC_PIPE_NAME, CMD_SHOW_SETTINGS, 2000);
+            log.log_info(&format!(
+                "Another instance is already running; sent {CMD_SHOW_SETTINGS} (ok={sent})"
+            ));
+            drop(window);
+            drop(apartment);
+            return Ok(0);
+        }
+        Err(error) => {
+            log.log_warn(
+                &format!("Could not acquire single-instance mutex: {error}"),
+                None,
+            );
+            None
+        }
+    };
     let console_handler = match ConsoleCloseHandler::install(window.hwnd()) {
         Ok(handler) => Some(handler),
         Err(error) => {
@@ -354,7 +397,6 @@ fn run_ui(
     let layout_store = TileLayoutStore::new(layout_path);
     let mut tile_layout = layout_store.load();
 
-    let dispatch_hwnd = window.hwnd();
     let watch_hwnd = dispatch_hwnd;
     let mut shell_watcher = match ShellWatcher::new(move |event| {
         let msg = match event {
@@ -2424,6 +2466,27 @@ fn run_ui(
                 }
             }
         }
+        WM_APP_IPC_COMMAND => {
+            let cmds: Vec<String> = ipc_commands
+                .lock()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default();
+            for cmd in cmds {
+                if cmd.eq_ignore_ascii_case(CMD_SHOW_SETTINGS) {
+                    pending_settings_page = Some(SettingsPage::General);
+                    let _ = post_message(dispatch_hwnd, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        WM_APP_IPC_EXIT => {
+            log.log_info("Received external exit signal; shutting down cleanly");
+            let _ = post_message(
+                dispatch_hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
         WM_APP_SHELL_LOST => {
             if let Some(old) = active_popup.take() {
                 set_tile_open(&tile_surfaces, old.tile_index, false);
@@ -2517,6 +2580,7 @@ fn run_ui(
     }
     drop(tray_icon);
     drop(shell_watcher);
+    drop(single_instance);
     drop(active_popup);
     drop(drop_registrations);
     for surface in &mut tile_surfaces {
