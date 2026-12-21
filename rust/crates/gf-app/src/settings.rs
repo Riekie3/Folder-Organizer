@@ -1775,6 +1775,50 @@ impl SettingsWindow {
         self.rebuild_tree();
     }
 
+    /// Updates live data that only `page` shows. The page is rebuilt when
+    /// `update` says something changed and the page is on screen.
+    fn update_page(&self, page: SettingsPage, update: impl FnOnce(&mut SettingsModel) -> bool) {
+        let visible = {
+            let mut state = self.state.borrow_mut();
+            update(&mut state.model) && state.model.active_page == page
+        };
+        if visible {
+            self.rebuild_tree();
+        }
+    }
+
+    pub fn show_folders(&self, folders: &[FolderDef]) {
+        self.update_page(SettingsPage::Layout, |model| {
+            let changed = model.folders != folders;
+            if changed {
+                model.folders = folders.to_vec();
+            }
+            changed
+        });
+    }
+
+    pub fn show_monitors(&self, monitors: &[MonitorDescriptor]) {
+        self.update_page(SettingsPage::Layout, |model| {
+            let changed = model.monitors != monitors;
+            if changed {
+                model.monitors = monitors.to_vec();
+            }
+            changed
+        });
+    }
+
+    pub fn show_recovery(&self, state: RecoveryState, last_event: String, reattach_count: u32) {
+        self.update_page(SettingsPage::Recovery, |model| {
+            let changed = model.recovery_state != state
+                || model.recovery_last_event != last_event
+                || model.reattach_count != reattach_count;
+            model.recovery_state = state;
+            model.recovery_last_event = last_event;
+            model.reattach_count = reattach_count;
+            changed
+        });
+    }
+
     /// Drains queued [`SettingsEvent`] items and processes any deferred page
     /// switches, timer arms, or tree rebuilds requested by widget callbacks.
     pub fn drain_events(&self, anim_service: &AnimationService) -> Vec<SettingsEvent> {

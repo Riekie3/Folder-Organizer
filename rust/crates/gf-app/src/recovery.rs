@@ -3,10 +3,11 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gf_core::log::{DiagnosticLogLevel, DiagnosticService};
 use gf_core::recovery::{RecoveryHost, RecoveryMachine, RecoveryState, RecoveryWait};
+use gf_win::clock::time_of_day;
 use gf_win::message_window::{kill_timer, set_timer};
 use gf_win::shell_watcher::ShellWatcher;
 use windows::Win32::Foundation::HWND;
@@ -20,13 +21,16 @@ type StateChangedCallback = Box<dyn FnMut(RecoveryState)>;
 
 struct AppRecoveryHost {
     epoch: Instant,
+    /// Unix time at `epoch`. The machine's clock counts on from here, so
+    /// changing the PC's clock never upsets the waiting times.
+    epoch_unix_ms: i64,
     log: Arc<DiagnosticService>,
     on_state_changed: Option<StateChangedCallback>,
 }
 
 impl RecoveryHost for AppRecoveryHost {
     fn now_ms(&self) -> i64 {
-        self.epoch.elapsed().as_millis().min(i64::MAX as u128) as i64
+        self.epoch_unix_ms + self.epoch.elapsed().as_millis().min(i64::MAX as u128 / 2) as i64
     }
 
     fn log(&mut self, level: DiagnosticLogLevel, message: &str, error: Option<&str>) {
@@ -62,6 +66,9 @@ impl ExplorerRecoveryDriver {
     ) -> Self {
         let host = AppRecoveryHost {
             epoch: Instant::now(),
+            epoch_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64),
             log,
             on_state_changed,
         };
@@ -72,17 +79,19 @@ impl ExplorerRecoveryDriver {
         }
     }
 
-    #[allow(dead_code)] // Read by Settings (R8.1) and Tray (R8.2).
     pub fn state(&self) -> RecoveryState {
         self.machine.state()
     }
 
-    #[allow(dead_code)]
-    pub fn last_event_message(&self) -> &str {
-        self.machine.last_event_message()
+    /// The last event and when it happened, as Settings shows it.
+    pub fn last_event(&self) -> String {
+        format!(
+            "{} ({})",
+            self.machine.last_event_message(),
+            time_of_day(self.machine.last_event_time_ms())
+        )
     }
 
-    #[allow(dead_code)]
     pub fn reattach_count(&self) -> u32 {
         self.machine.reattach_count()
     }
@@ -331,7 +340,7 @@ mod tests {
         });
         assert_eq!(verify_calls.get(), 1);
         assert_eq!(driver.state(), RecoveryState::Healthy);
-        assert!(!driver.last_event_message().is_empty());
+        assert!(driver.last_event().ends_with(')'));
 
         driver.set_paused(true);
         assert!(driver.is_paused());

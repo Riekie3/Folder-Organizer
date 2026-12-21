@@ -355,6 +355,48 @@ fn auto_backup_rotation_keeps_max_10_backups() {
 }
 
 #[test]
+fn reset_puts_the_defaults_back_after_a_safety_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = new_setup(temp.path(), "main");
+    let folder = s.folders.folders()[0].id.clone();
+    assert!(s.folders.rename_folder(&folder, "Mine"));
+
+    let settings = s.backup.reset_to_defaults(&s.config, true).unwrap();
+
+    assert!(settings.start_with_windows);
+    let names =
+        |folders: &[FolderDef]| -> Vec<String> { folders.iter().map(|f| f.name.clone()).collect() };
+    assert_eq!(
+        names(&s.config.load_folders().folders),
+        names(&ConfigurationManager::create_default_folders().folders)
+    );
+    let backups = fs::read_dir(s.backup.backups_directory()).unwrap().count();
+    assert_eq!(backups, 1);
+}
+
+#[test]
+fn reset_changes_nothing_when_the_safety_backup_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = new_setup(temp.path(), "main");
+    let folder = s.folders.folders()[0].id.clone();
+    assert!(s.folders.rename_folder(&folder, "Mine"));
+    // A file where the backups folder belongs, so no backup can be written.
+    let backups = s.backup.backups_directory().to_path_buf();
+    let _ = fs::remove_dir_all(&backups);
+    fs::write(&backups, b"in the way").unwrap();
+
+    assert!(s.backup.reset_to_defaults(&s.config, false).is_err());
+
+    assert!(
+        s.config
+            .load_folders()
+            .folders
+            .iter()
+            .any(|f| f.name == "Mine")
+    );
+}
+
+#[test]
 fn merge_mode_unions_items_and_resolves_collisions() {
     let temp = tempfile::tempdir().unwrap();
     let mut s = new_setup(temp.path(), "main");

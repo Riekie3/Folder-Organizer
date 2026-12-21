@@ -32,6 +32,7 @@ use gf_ui::graphics::{Brush, Canvas, Color, GradientStop, Rect, Transform2D};
 use gf_ui::menu::{GlassMenuItem, show_glass_menu};
 use gf_ui::text::{TextAlign, TextStyle};
 use gf_ui::theme::ThemeColors;
+use gf_ui::tooltip::HoverTip;
 use gf_ui::window::{
     CursorKind, LayeredWindow, MouseButton, WindowContext, WindowHandler, WindowOptions,
 };
@@ -561,6 +562,7 @@ pub struct FolderPopup {
     file_drag_over: bool,
     is_showing_dialog: bool,
     closing_signaled: bool,
+    tip: HoverTip,
     on_close: Option<Box<dyn FnMut()>>,
     on_item_click: Option<Box<dyn FnMut(FolderItem)>>,
     on_add_items: Option<Box<dyn FnMut()>>,
@@ -642,6 +644,7 @@ impl FolderPopup {
             file_drag_over: false,
             is_showing_dialog: false,
             closing_signaled: false,
+            tip: HoverTip::default(),
             on_close: None,
             on_item_click: None,
             on_add_items: None,
@@ -707,6 +710,7 @@ impl FolderPopup {
             return;
         }
         self.cancel_drag_immediately(ctx);
+        self.tip.set(ctx, None);
         self.is_closing = true;
         self.hovered_header = None;
         self.pressed_header = None;
@@ -1754,6 +1758,7 @@ impl FolderPopup {
             return;
         }
         let direction = (target - self.current_page).signum();
+        self.tip.set(ctx, None);
         self.current_page = target;
         self.hovered_item = None;
         self.pressed_item = None;
@@ -2024,6 +2029,43 @@ impl FolderPopup {
         }
     }
 
+    /// The tooltip for the spot at `(x, y)`: the header buttons say what they
+    /// do, an item shows where it points, and its amber mark says what is wrong.
+    fn tip_at(
+        &self,
+        header: Option<HeaderButton>,
+        item: Option<usize>,
+        x: f32,
+        y: f32,
+    ) -> Option<String> {
+        if let Some(button) = header {
+            let text = match button {
+                HeaderButton::More => "More",
+                HeaderButton::Close => "Close",
+                HeaderButton::Expand if self.expanded => "Show fewer",
+                HeaderButton::Expand if self.can_expand() => "Show more",
+                HeaderButton::Expand => "Everything already fits",
+            };
+            return Some(text.to_owned());
+        }
+        let local_idx = item?;
+        let item = self.folder.items.get(self.page_slice().0 + local_idx)?;
+        if self.missing_item_ids.contains(&item.id)
+            && let Some((dx, dy)) = self.geometry.dip_to_design(x, y)
+            && rect_contains(
+                missing_badge_rect(icon_host_rect(
+                    self.geometry.item_cell_design_rect(local_idx),
+                    self.appearance.icon_size as f32,
+                )),
+                dx,
+                dy,
+            )
+        {
+            return Some("Target file or application was not found".to_owned());
+        }
+        Some(item.target_path.clone())
+    }
+
     fn hit_empty_add_button(&self, dx: f32, dy: f32) -> bool {
         self.folder.items.is_empty()
             && rect_contains(self.geometry.empty_add_button_design_rect(), dx, dy)
@@ -2047,13 +2089,27 @@ impl FolderPopup {
     }
 }
 
-fn paint_missing_badge(canvas: &mut Canvas<'_>, icon_host: Rect) {
-    // 26 x 26 amber (#F59E0B) circle with bold black "!" at bottom-right of iconHost
-    // (FolderPopup.xaml.cs CreateMissingBadge).
+/// Where an item's icon goes inside its `cell`.
+fn icon_host_rect(cell: Rect, icon_size: f32) -> Rect {
+    Rect::from_xywh(
+        cell.left + (cell.width() - icon_size) / 2.0,
+        cell.top + 10.0,
+        icon_size,
+        icon_size,
+    )
+}
+
+/// The 26 x 26 mark at the bottom right of an icon (`CreateMissingBadge`).
+fn missing_badge_rect(icon_host: Rect) -> Rect {
     let size = 26.0f32;
-    let badge = Rect::from_xywh(icon_host.right - size, icon_host.bottom - size, size, size);
-    let cx = badge.left + size * 0.5;
-    let cy = badge.top + size * 0.5;
+    Rect::from_xywh(icon_host.right - size, icon_host.bottom - size, size, size)
+}
+
+fn paint_missing_badge(canvas: &mut Canvas<'_>, icon_host: Rect) {
+    // Amber (#F59E0B) circle with a bold black "!".
+    let badge = missing_badge_rect(icon_host);
+    let cx = (badge.left + badge.right) * 0.5;
+    let cy = (badge.top + badge.bottom) * 0.5;
     canvas.fill_ellipse(cx, cy, 13.0, 13.0, Color::from_rgb8(0xF5, 0x9E, 0x0B));
     let style = TextStyle::body(17.0, Color::BLACK)
         .with_semi_bold(true)
@@ -2256,6 +2312,8 @@ impl WindowHandler for FolderPopup {
                 None => (false, None, None, None, false),
             };
         self.set_header_hovered(in_header, ctx);
+        let tip = self.tip_at(new_header, new_item, x, y);
+        self.tip.set(ctx, tip.as_deref());
         if let Some(pressed) = self.pressed_item
             && new_item != Some(pressed)
         {
@@ -2275,6 +2333,7 @@ impl WindowHandler for FolderPopup {
     }
 
     fn mouse_leave(&mut self, ctx: &WindowContext) {
+        self.tip.set(ctx, None);
         self.set_header_hovered(false, ctx);
         if let Some(pressed) = self.pressed_item {
             self.set_item_press_scale(pressed, false, ctx);
@@ -2301,6 +2360,7 @@ impl WindowHandler for FolderPopup {
     }
 
     fn mouse_down(&mut self, ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
+        self.tip.dismiss(ctx);
         if self.is_closing || button != MouseButton::Left {
             return;
         }
@@ -2497,6 +2557,9 @@ impl WindowHandler for FolderPopup {
     fn timer(&mut self, ctx: &WindowContext, id: usize) {
         if id == PAGE_FLIP_TIMER_ID {
             self.on_page_flip_timer(ctx);
+            return;
+        }
+        if self.tip.timer(ctx, id, &self.theme) {
             return;
         }
         if id == ANIM_TIMER_ID && self.animator.tick(f64::from(ANIM_TICK_MS), Some(ctx)) {
@@ -2913,9 +2976,7 @@ impl PopupContentView<'_> {
         press_scale: f32,
         label_style: &TextStyle,
     ) {
-        let icon_left = cell.left + (cell.width() - icon_size) / 2.0;
-        let icon_top = cell.top + 10.0;
-        let icon_host = Rect::from_xywh(icon_left, icon_top, icon_size, icon_size);
+        let icon_host = icon_host_rect(cell, icon_size);
         let draw_icon = |ic: &mut Canvas<'_>| {
             if let Some(icon) = self.icons.get(&item.id) {
                 if icon.is_low_res {
@@ -2966,7 +3027,7 @@ impl PopupContentView<'_> {
         }
 
         let label_left = cell.left + (cell.width() - LABEL_WIDTH) / 2.0;
-        let label_top = icon_top + icon_size + 9.0;
+        let label_top = icon_host.bottom + 9.0;
         let label_rect =
             Rect::from_xywh(label_left, label_top, LABEL_WIDTH, LABEL_LINE_HEIGHT * 2.0);
         canvas.draw_text(&item.display_name, label_rect, label_style);
@@ -3129,6 +3190,50 @@ mod tests {
             geom.window_y,
             geom.card_screen_px.top - SHADOW_MARGIN as i32
         );
+    }
+
+    #[test]
+    fn tooltips_name_the_buttons_and_show_where_an_item_points() {
+        let mut work = work_folder();
+        work.items.truncate(1);
+        let mut item = work.items.first().cloned().unwrap_or_default();
+        item.target_path = r"C:\gone\nothing-here.exe".to_owned();
+        work.items = vec![item];
+        let work_area = RectInt::new(0, 0, 1920, 1040);
+        let anchor = RectInt::new(120, 120, 146, 126);
+        let geom = PopupGeometry::compute(1, PopupGrid::DEFAULT, anchor, work_area, 1.0);
+        let mut popup = FolderPopup::new(work.clone(), geom, GlassAppearance::default(), None);
+
+        let header = |button| popup.tip_at(Some(button), None, 0.0, 0.0);
+        assert_eq!(header(HeaderButton::More).as_deref(), Some("More"));
+        assert_eq!(header(HeaderButton::Close).as_deref(), Some("Close"));
+        assert_eq!(
+            header(HeaderButton::Expand).as_deref(),
+            Some("Everything already fits")
+        );
+        assert_eq!(popup.tip_at(None, None, 0.0, 0.0), None);
+
+        let target = work.items[0].target_path.clone();
+        assert_eq!(popup.tip_at(None, Some(0), 0.0, 0.0), Some(target.clone()));
+
+        popup.missing_item_ids.insert(work.items[0].id.clone());
+        let badge = missing_badge_rect(icon_host_rect(
+            geom.item_cell_design_rect(0),
+            popup.appearance.icon_size as f32,
+        ));
+        let to_dip = |x: f32, y: f32| {
+            (
+                geom.card_dips.left + x * geom.fit_scale,
+                geom.card_dips.top + y * geom.fit_scale,
+            )
+        };
+        let (x, y) = to_dip(badge.left + 13.0, badge.top + 13.0);
+        assert_eq!(
+            popup.tip_at(None, Some(0), x, y).as_deref(),
+            Some("Target file or application was not found")
+        );
+        let (x, y) = to_dip(badge.left - 20.0, badge.top - 20.0);
+        assert_eq!(popup.tip_at(None, Some(0), x, y), Some(target));
     }
 
     #[test]

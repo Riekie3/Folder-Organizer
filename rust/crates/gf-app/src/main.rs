@@ -64,6 +64,7 @@ use gf_ui::dialogs::{
 };
 use gf_ui::glass::window::{GlassWindow, GlassWindowOptions};
 use gf_ui::menu::show_glass_menu;
+use gf_ui::theme::ThemeColors;
 use gf_ui::window::LayeredWindow;
 use gf_win::clock::LocalTimeClock;
 use gf_win::com::{ComApartment, OleApartment};
@@ -74,7 +75,7 @@ use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, kill_timer, post_message, run_message_loop_with, set_timer,
 };
 use gf_win::shell::dialogs::{
-    add_applications_options, add_files_options, add_folders_options, change_item_icon_options,
+    add_applications_options, add_files_options, add_folders_options,
     choose_folder_picture_options, export_backup_options, pick_open_paths, pick_save_path,
     popup_add_items_options, restore_backup_options,
 };
@@ -91,7 +92,7 @@ use gf_win::startup::{
 use gf_win::tray::{
     TrayIcon, WM_TRAY_CALLBACK, cursor_screen_pos, set_foreground as set_tray_foreground,
 };
-use gf_win::wic::{decode_image_bytes_pbgra, max_frame_dimension};
+use gf_win::wic::decode_image_bytes_pbgra;
 use icon_cache::{IconCacheService, LoadedItemIcon};
 use monitors::{
     MONITOR_DEBOUNCE_TIMER_ID, MonitorService, apply_monitors_changed, register_folder_placement,
@@ -157,6 +158,8 @@ const WM_APP_IPC_COMMAND: u32 = WM_APP + 0x28;
 const WM_APP_TILE_LOST: u32 = WM_APP + 0x29;
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 0x2A;
 
+/// C# `TileClicked`: a click this soon after a popup closed is the one that closed it.
+const REOPEN_GUARD: Duration = Duration::from_millis(350);
 const MEMORY_TRIM_TIMER_ID: usize = 0x4746_0301;
 const MEMORY_TRIM_DELAY_MS: u32 = 5_000;
 
@@ -219,6 +222,7 @@ fn run() -> u8 {
         None => AppPaths::resolve(),
     };
     let log = Arc::new(DiagnosticService::new(paths.logs_dir(), LocalTimeClock));
+    log_panics(&log);
     log.log_info(&format!(
         "Starting GlassFolders (host={:?}, pid={})",
         command_line.host_kind,
@@ -235,9 +239,34 @@ fn run() -> u8 {
         Ok(code) => code,
         Err(message) => {
             log.log_error(&message, None);
+            show_startup_error(&message, &paths.logs_dir());
             1
         }
     }
+}
+
+/// Writes a crash to the log. The process ends right after the hook, so this
+/// is the only trace a crash leaves.
+fn log_panics(log: &Arc<DiagnosticService>) {
+    let log = Arc::clone(log);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log.log_error("GlassFolders crashed", Some(&info.to_string()));
+        previous(info);
+    }));
+}
+
+/// Tells the user why nothing appeared (`App.ShowStartupError`).
+fn show_startup_error(message: &str, logs_dir: &Path) {
+    let text = format!(
+        "GlassFolders could not start.\n\n{message}\n\nThe log in {} has the details.",
+        logs_dir.display()
+    );
+    GlassMessageBox::show(
+        None,
+        &AppearanceService::new(),
+        &GlassMessageBoxOptions::new("GlassFolders", &text).with_kind(GlassMessageKind::Error),
+    );
 }
 
 fn run_gallery() -> Result<u8, String> {
@@ -488,7 +517,8 @@ fn run_ui(
                 dispatch_hwnd,
                 &tile_queues,
                 &log,
-            )
+            );
+            set_tile_theme(&tile_surfaces, *appearance_service.colors());
         };
     }
     let desktop_ready = host.refresh_desktop();
@@ -548,9 +578,11 @@ fn run_ui(
                     last_popup_closed = Some((old.tile_index, Instant::now()));
                 }
             }
-            if last_popup_closed.is_some_and(|(last_idx, closed)| {
-                last_idx == index && closed.elapsed() < Duration::from_millis(250)
-            }) {
+            // The click that closed this folder's popup must not reopen it.
+            if last_popup_closed
+                .take_if(|(last_idx, _)| *last_idx == index)
+                .is_some_and(|(_, closed)| closed.elapsed() < REOPEN_GUARD)
+            {
                 return;
             }
             let Some(surface) = tile_surfaces.get(index) else {
@@ -560,13 +592,15 @@ fn run_ui(
             let Some(folder) = folder else {
                 return;
             };
+            let Some(metrics) = surface
+                .window()
+                .and_then(|w| w.with_handler::<FolderTile, _>(|t| t.metrics()))
+            else {
+                return;
+            };
             let rect = surface.screen_rect();
-            let anchor = RectInt::new(
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-            );
+            let scale = monitor_service.primary_monitor().dpi_scale.max(0.5);
+            let anchor = placement::plate_at(rect.left, rect.top, metrics, scale);
             popup_count += 1;
             let popup_id = popup_count;
             let close_hwnd = dispatch_hwnd;
@@ -773,6 +807,7 @@ fn run_ui(
                     }
                 }
             }
+            sync_settings_folders(active_settings.as_ref(), &folder_manager);
         }
         WM_APP_POPUP_ADD_ITEMS => {
             if let Some(open) = active_popup.as_ref()
@@ -790,15 +825,24 @@ fn run_ui(
                     Some(open.window.hwnd()),
                     &popup_add_items_options(&folder_name),
                 );
+                let picked = picked.unwrap_or_else(|error| {
+                    report_add_error(
+                        Some(open.window.hwnd()),
+                        &folder_name,
+                        false,
+                        &error.message(),
+                        &appearance_service,
+                        &log,
+                    );
+                    Vec::new()
+                });
                 let _ = open
                     .window
                     .with_handler::<FolderPopup, _>(|p| p.set_showing_dialog(false));
                 open.window.show();
-                if let Ok(paths) = picked
-                    && !paths.is_empty()
-                {
+                if !picked.is_empty() {
                     let mut added = Vec::new();
-                    for path in paths {
+                    for path in picked {
                         let item = folder_item_from_path(&path);
                         if folder_manager.add_item(&folder_id, item.clone()) {
                             added.push(item);
@@ -833,6 +877,7 @@ fn run_ui(
                     }
                 }
             }
+            sync_settings_folders(active_settings.as_ref(), &folder_manager);
         }
         WM_APP_POPUP_ITEM_ACTION => {
             let actions: Vec<PopupItemAction> = pending_item_actions
@@ -888,136 +933,45 @@ fn run_ui(
                             let _ = open
                                 .window
                                 .with_handler::<FolderPopup, _>(|p| p.set_showing_dialog(true));
-                            let picked = pick_open_paths(
-                                Some(open.window.hwnd()),
-                                &change_item_icon_options(&item.display_name),
+                            let item_icons_dir = paths.item_icons_dir();
+                            let chosen = folder_picture::pick_item_icon(
+                                open.window.hwnd(),
+                                &item,
+                                &item_icons_dir,
+                                &appearance_service,
+                                &log,
                             );
                             let _ = open
                                 .window
                                 .with_handler::<FolderPopup, _>(|p| p.set_showing_dialog(false));
                             open.window.show();
-                            if let Ok(chosen) = picked
-                                && let Some(src) = chosen.first()
-                            {
-                                let item_icons_dir = paths.item_icons_dir();
-                                match ItemIconFiles::store(src, &item.id, &item_icons_dir) {
-                                    Ok(copy) => {
-                                        let dim = max_frame_dimension(&copy);
-                                        let approved = match dim {
-                                            Ok(px)
-                                                if px
-                                                    < ItemIconFiles::MIN_RECOMMENDED_PIXELS
-                                                        as u32 =>
-                                            {
-                                                let warn_msg = format!(
-                                                    "This picture is {px} px wide, which may look blurry in the folder popup.\n\n{}",
-                                                    ItemIconFiles::RECOMMENDATION_TEXT
-                                                );
-                                                let _ = open.window.with_handler::<FolderPopup, _>(
-                                                    |p| p.set_showing_dialog(true),
-                                                );
-                                                let ans = GlassMessageBox::show(
-                                                    Some(open.window.hwnd()),
-                                                    &appearance_service,
-                                                    &GlassMessageBoxOptions::new(
-                                                        "Low-resolution icon",
-                                                        &warn_msg,
-                                                    )
-                                                    .with_buttons(GlassMessageButtons::YesNo)
-                                                    .with_kind(GlassMessageKind::Warning)
-                                                    .with_labels("Use Anyway", "Cancel"),
-                                                );
-                                                let _ = open.window.with_handler::<FolderPopup, _>(
-                                                    |p| p.set_showing_dialog(false),
-                                                );
-                                                open.window.show();
-                                                ans == GlassMessageResult::Yes
-                                            }
-                                            Ok(_) => true,
-                                            Err(_) => {
-                                                let _ = open.window.with_handler::<FolderPopup, _>(
-                                                    |p| p.set_showing_dialog(true),
-                                                );
-                                                GlassMessageBox::show(
-                                                    Some(open.window.hwnd()),
-                                                    &appearance_service,
-                                                    &GlassMessageBoxOptions::new(
-                                                        "Could not read image",
-                                                        "That file could not be decoded as an image.",
-                                                    )
-                                                    .with_kind(GlassMessageKind::Error),
-                                                );
-                                                let _ = open.window.with_handler::<FolderPopup, _>(
-                                                    |p| p.set_showing_dialog(false),
-                                                );
-                                                open.window.show();
-                                                false
-                                            }
-                                        };
-                                        if approved
-                                            && folder_manager.set_item_icon(
-                                                &folder_id,
-                                                &item.id,
-                                                Some(copy.to_string_lossy().as_ref()),
-                                            )
-                                        {
-                                            icon_cache.trim_memory_cache();
-                                            if let Some(updated) =
-                                                folder_manager.get_folder(&folder_id).cloned()
-                                            {
-                                                let _ =
-                                                    open.window.with_handler_ctx::<FolderPopup, _>(
-                                                        |p, ctx| {
-                                                            p.refresh_folder(updated.clone(), ctx);
-                                                        },
-                                                    );
-                                                if let Some(changed) = updated.find_item(&item.id) {
-                                                    load_popup_icons(
-                                                        &open.window,
-                                                        std::slice::from_ref(changed),
-                                                        &appearance,
-                                                        &mut icon_cache,
-                                                        dispatch_hwnd,
-                                                        &pending_icons,
-                                                    );
-                                                }
-                                            }
-                                            log.log_info(&format!(
-                                                "Item '{}' now shows a chosen icon",
-                                                item.display_name
-                                            ));
-                                        } else {
-                                            ItemIconFiles::delete_copy(
-                                                Some(copy.to_string_lossy().as_ref()),
-                                                &item_icons_dir,
+                            if let Some(copy) = chosen {
+                                if folder_manager.set_item_icon(&folder_id, &item.id, copy.to_str())
+                                {
+                                    icon_cache.trim_memory_cache();
+                                    if let Some(updated) =
+                                        folder_manager.get_folder(&folder_id).cloned()
+                                    {
+                                        let _ = open.window.with_handler_ctx::<FolderPopup, _>(
+                                            |p, ctx| p.refresh_folder(updated.clone(), ctx),
+                                        );
+                                        if let Some(changed) = updated.find_item(&item.id) {
+                                            load_popup_icons(
+                                                &open.window,
+                                                std::slice::from_ref(changed),
+                                                &appearance,
+                                                &mut icon_cache,
+                                                dispatch_hwnd,
+                                                &pending_icons,
                                             );
                                         }
                                     }
-                                    Err(err) => {
-                                        log.log_warn(
-                                            &format!(
-                                                "Icon for '{}' rejected: {err}",
-                                                item.display_name
-                                            ),
-                                            None,
-                                        );
-                                        let _ = open.window.with_handler::<FolderPopup, _>(|p| {
-                                            p.set_showing_dialog(true)
-                                        });
-                                        GlassMessageBox::show(
-                                            Some(open.window.hwnd()),
-                                            &appearance_service,
-                                            &GlassMessageBoxOptions::new(
-                                                "Could not change icon",
-                                                &err.to_string(),
-                                            )
-                                            .with_kind(GlassMessageKind::Error),
-                                        );
-                                        let _ = open.window.with_handler::<FolderPopup, _>(|p| {
-                                            p.set_showing_dialog(false)
-                                        });
-                                        open.window.show();
-                                    }
+                                    log.log_info(&format!(
+                                        "Item '{}' now shows a chosen icon",
+                                        item.display_name
+                                    ));
+                                } else {
+                                    ItemIconFiles::delete_copy(copy.to_str(), &item_icons_dir);
                                 }
                             }
                         }
@@ -1079,6 +1033,7 @@ fn run_ui(
                     }
                 }
             }
+            sync_settings_folders(active_settings.as_ref(), &folder_manager);
         }
         WM_APP_TILE_DROP_ENTER => {
             set_tile_drag_over(&tile_surfaces, wparam.0, true);
@@ -1127,6 +1082,7 @@ fn run_ui(
                     ));
                 }
             }
+            sync_settings_folders(active_settings.as_ref(), &folder_manager);
         }
         WM_APP_TILE_DRAG_MOVE => {
             if let Some((index, nx, ny)) = pending_drag_move.lock().ok().and_then(|mut g| g.take())
@@ -1187,7 +1143,7 @@ fn run_ui(
                     monitor_service.monitors(),
                     tile_w,
                     tile_h,
-                    true,
+                    false,
                 );
                 save_position(
                     &mut tile_layout,
@@ -1382,7 +1338,7 @@ fn run_ui(
                                                     monitor_service.monitors(),
                                                     new_w,
                                                     new_h,
-                                                    true,
+                                                    false,
                                                 );
                                                 save_position(
                                                     &mut tile_layout,
@@ -1571,9 +1527,18 @@ fn run_ui(
                                     MENU_CMD_ADD_FOLDERS => add_folders_options(&folder.name),
                                     _ => add_files_options(&folder.name),
                                 };
-                                if let Ok(paths) = pick_open_paths(None, &opts)
-                                    && !paths.is_empty()
-                                {
+                                let paths = pick_open_paths(None, &opts).unwrap_or_else(|error| {
+                                    report_add_error(
+                                        None,
+                                        &folder.name,
+                                        cmd == MENU_CMD_ADD_FOLDERS,
+                                        &error.message(),
+                                        &appearance_service,
+                                        &log,
+                                    );
+                                    Vec::new()
+                                });
+                                if !paths.is_empty() {
                                     let added = add_paths_to_folder(
                                         &mut folder_manager,
                                         &folder_id,
@@ -1661,7 +1626,7 @@ fn run_ui(
                                         monitor_service.monitors(),
                                         new_w,
                                         new_h,
-                                        true,
+                                        false,
                                     );
                                     save_position(
                                         &mut tile_layout,
@@ -1737,7 +1702,7 @@ fn run_ui(
                 model.monitors = monitor_service.monitors().to_vec();
                 model.folders = folder_manager.folders().to_vec();
                 model.recovery_state = recovery.state();
-                model.recovery_last_event = recovery.last_event_message().to_owned();
+                model.recovery_last_event = recovery.last_event();
                 model.reattach_count = recovery.reattach_count();
                 model.active_page = target_page;
                 match SettingsWindow::open(
@@ -1762,6 +1727,7 @@ fn run_ui(
                 match ev {
                     SettingsEvent::LivePreview(preview) => {
                         appearance_service.apply(&preview);
+                        set_tile_theme(&tile_surfaces, *appearance_service.colors());
                         if let Some(w) = active_settings.as_ref() {
                             w.apply_appearance(
                                 appearance_service.glass(),
@@ -1787,6 +1753,7 @@ fn run_ui(
                                 appearance_service.is_glass_allowed(),
                             );
                         }
+                        set_tile_theme(&tile_surfaces, *appearance_service.colors());
                         for surface in &tile_surfaces {
                             if let Some(win) = surface.window()
                                 && let Some(folder) = folder_manager.get_folder(surface.id())
@@ -1828,16 +1795,7 @@ fn run_ui(
                     }
                     SettingsEvent::RecoverNow => {
                         recovery.recover_now();
-                        if let Some(w) = active_settings.as_ref() {
-                            let st = recovery.state();
-                            let msg = recovery.last_event_message().to_owned();
-                            let count = recovery.reattach_count();
-                            w.sync_model(|m| {
-                                m.recovery_state = st;
-                                m.recovery_last_event = msg;
-                                m.reattach_count = count;
-                            });
-                        }
+                        sync_settings_recovery(active_settings.as_ref(), &recovery);
                     }
                     SettingsEvent::OpenLogs => {
                         let req = LaunchRequest {
@@ -2039,12 +1997,23 @@ fn run_ui(
                             .with_danger_yes(true),
                         );
                         if ans == GlassMessageResult::Yes {
-                            let svc = BackupService::new(Some(paths.base_app_data_dir()));
-                            let _ = svc.create_auto_backup(&config, "reset");
-                            let defaults = ConfigurationManager::create_default_folders();
-                            let _ = config.save_folders(&defaults);
-                            let fresh = AppSettings::default();
-                            let _ = config.save_settings(&fresh);
+                            let fresh = match BackupService::new(Some(paths.base_app_data_dir()))
+                                .reset_to_defaults(&config, is_startup_enabled())
+                            {
+                                Ok(fresh) => fresh,
+                                Err(err) => {
+                                    let reason = err.to_string();
+                                    log.log_error("Reset to defaults failed", Some(&reason));
+                                    let msg = format!("Settings could not be reset.\n\n{reason}");
+                                    GlassMessageBox::show(
+                                        owner,
+                                        &appearance_service,
+                                        &GlassMessageBoxOptions::new("Reset failed", &msg)
+                                            .with_kind(GlassMessageKind::Error),
+                                    );
+                                    continue;
+                                }
+                            };
                             folder_manager.reload();
                             settings = fresh;
                             log.set_current_log_level(DiagnosticService::level_for(Some(
@@ -2170,14 +2139,7 @@ fn run_ui(
                                 set_tile_open(&tile_surfaces, old.tile_index, false);
                             }
                             set_all_tiles_visible(&tile_surfaces, visible);
-                            if let Some(w) = active_settings.as_ref() {
-                                let st = recovery.state();
-                                let msg = recovery.last_event_message().to_owned();
-                                w.sync_model(|m| {
-                                    m.recovery_state = st;
-                                    m.recovery_last_event = msg;
-                                });
-                            }
+                            sync_settings_recovery(active_settings.as_ref(), &recovery);
                             log.log_info(&format!("GlassFolders paused={is_paused}"));
                         }
                         TRAY_CMD_SETTINGS => {
@@ -2191,6 +2153,7 @@ fn run_ui(
                         }
                         TRAY_CMD_RECOVER_NOW => {
                             recovery.recover_now();
+                            sync_settings_recovery(active_settings.as_ref(), &recovery);
                         }
                         TRAY_CMD_ABOUT => {
                             pending_settings_page = Some(SettingsPage::About);
@@ -2249,12 +2212,14 @@ fn run_ui(
                 set_tile_open(&tile_surfaces, old.tile_index, false);
             }
             recovery.notify_shell_lost();
+            sync_settings_recovery(active_settings.as_ref(), &recovery);
         }
         WM_APP_SHELL_READY => {
             if let Some(icon) = tray_icon.as_mut() {
                 icon.recreate();
             }
             recovery.notify_shell_ready();
+            sync_settings_recovery(active_settings.as_ref(), &recovery);
         }
         WM_APP_SYSTEM_RESUMED => {
             recovery.notify_system_resume(|| {
@@ -2265,6 +2230,7 @@ fn run_ui(
                     tiles_should_be_visible(folders_hidden, is_paused),
                 )
             });
+            sync_settings_recovery(active_settings.as_ref(), &recovery);
         }
         WM_APP_DISPLAY_CHANGED => {
             monitor_service.notify_display_changed();
@@ -2277,9 +2243,11 @@ fn run_ui(
                     tiles_should_be_visible(folders_hidden, is_paused),
                 )
             });
+            sync_settings_recovery(active_settings.as_ref(), &recovery);
         }
         WM_APP_SETTING_CHANGED => {
             appearance_service.apply(&settings);
+            set_tile_theme(&tile_surfaces, *appearance_service.colors());
             if let Some(w) = active_settings.as_ref() {
                 w.apply_appearance(
                     appearance_service.glass(),
@@ -2299,6 +2267,7 @@ fn run_ui(
                 shell_watcher.as_mut(),
                 &log,
             );
+            sync_settings_recovery(active_settings.as_ref(), &recovery);
             // Reattaching shows the tiles, so hide them again if they should be.
             if !tiles_should_be_visible(folders_hidden, is_paused) {
                 set_all_tiles_visible(&tile_surfaces, false);
@@ -2357,6 +2326,13 @@ fn run_ui(
                 }
                 placed_monitors = monitor_service.monitors().to_vec();
                 placed_primary = primary;
+                // An open popup was laid out for the old screen.
+                if let Some(old) = active_popup.take() {
+                    set_tile_open(&tile_surfaces, old.tile_index, false);
+                }
+                if let Some(window) = active_settings.as_ref() {
+                    window.show_monitors(&placed_monitors);
+                }
             }
             schedule_backdrop_refresh(dispatch_hwnd);
         }
@@ -2848,9 +2824,50 @@ fn create_folder_from_editor(
 /// Shows the current folders in an open Settings window.
 fn sync_settings_folders(window: Option<&SettingsWindow>, manager: &FolderManager) {
     if let Some(window) = window {
-        let folders = manager.folders().to_vec();
-        window.sync_model(|model| model.folders = folders);
+        window.show_folders(manager.folders());
     }
+}
+
+/// Shows the current recovery state in an open Settings window.
+fn sync_settings_recovery(window: Option<&SettingsWindow>, recovery: &ExplorerRecoveryDriver) {
+    if let Some(window) = window {
+        window.show_recovery(
+            recovery.state(),
+            recovery.last_event(),
+            recovery.reattach_count(),
+        );
+    }
+}
+
+/// Gives the tiles the colours of the current theme, for their tooltips.
+fn set_tile_theme(surfaces: &[DesktopSurface], theme: ThemeColors) {
+    for window in surfaces.iter().filter_map(DesktopSurface::window) {
+        let _ = window.with_handler::<FolderTile, _>(|tile| tile.set_theme(theme));
+    }
+}
+
+/// Tells the user that files or folders could not be added
+/// (`PocController.AddFiles`, `AddFolder`).
+fn report_add_error(
+    owner: Option<HWND>,
+    folder_name: &str,
+    folders: bool,
+    reason: &str,
+    appearance: &AppearanceService,
+    log: &DiagnosticService,
+) {
+    log.log_error(&format!("Error adding to '{folder_name}'"), Some(reason));
+    let (title, text) = if folders {
+        ("Couldn't add the folder", "The folder could not be added.")
+    } else {
+        ("Couldn't add the files", "Some files could not be added.")
+    };
+    GlassMessageBox::show(
+        owner,
+        appearance,
+        &GlassMessageBoxOptions::new(title, &format!("{text}\n\n{reason}"))
+            .with_kind(GlassMessageKind::Error),
+    );
 }
 
 /// Gives `popup` the icons of `items`: cached ones now, the others from a
@@ -3004,14 +3021,8 @@ fn refresh_tile_backdrop(
         fallback_scale.max(0.5)
     };
     let rect = surface.screen_rect();
-    let ww = (metrics.window_width() * scale).round_ties_even() as i32;
-    let wh = (metrics.window_height() * scale).round_ties_even() as i32;
-    let pw = (metrics.plate_width * scale).round_ties_even() as i32;
-    let ph = (metrics.plate_height * scale).round_ties_even() as i32;
-    let plate = RectInt::new(rect.left + (ww - pw) / 2, rect.top + (wh - ph) / 2, pw, ph);
-    let bw = (metrics.box_width * scale).round_ties_even() as i32;
-    let bh = (metrics.box_height * scale).round_ties_even() as i32;
-    let box_rect = RectInt::new(rect.left + (ww - bw) / 2, rect.top + (wh - bh) / 2, bw, bh);
+    let plate = placement::plate_at(rect.left, rect.top, metrics, scale);
+    let box_rect = placement::box_at(rect.left, rect.top, metrics, scale);
     let line = (metrics.label_line_height * scale).round_ties_even() as i32;
     let bottom_pad = (FolderTileMetrics::BOX_BOTTOM_PADDING * scale).round_ties_even() as i32;
     let label = RectInt::new(

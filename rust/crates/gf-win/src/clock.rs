@@ -4,8 +4,12 @@
 //! `yyyy-MM-dd HH:mm:ss.fff`; the Win32 equivalent is `GetLocalTime`.
 
 use gf_core::log::TimestampClock;
-use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+/// Milliseconds from the FILETIME epoch (1601) to the Unix epoch (1970).
+const FILETIME_UNIX_OFFSET_MS: i64 = 11_644_473_600_000;
 
 /// Formats a local `SYSTEMTIME` the way `DiagnosticService` formats
 /// `DateTime.Now`: 24-hour clock, zero-padded fields, millisecond fraction.
@@ -19,6 +23,31 @@ pub fn format_local_time(time: &SYSTEMTIME) -> String {
         time.wMinute,
         time.wSecond,
         time.wMilliseconds
+    )
+}
+
+/// The local time of day of `unix_ms` (milliseconds since 1970, UTC) as
+/// `HH:mm:ss`, or an empty string for a time Windows cannot convert.
+pub fn time_of_day(unix_ms: i64) -> String {
+    let ticks = unix_ms
+        .saturating_add(FILETIME_UNIX_OFFSET_MS)
+        .saturating_mul(10_000) as u64;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: both pointers are to live values on this stack frame.
+    let converted = unsafe { FileTimeToSystemTime(&file_time, &mut utc) }
+        // SAFETY: as above; `None` asks for the current time zone.
+        .and_then(|()| unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) });
+    if converted.is_err() {
+        return String::new();
+    }
+    format!(
+        "{:02}:{:02}:{:02}",
+        local.wHour, local.wMinute, local.wSecond
     )
 }
 
@@ -65,6 +94,21 @@ mod tests {
             wMilliseconds: 6,
         };
         assert_eq!(format_local_time(&time), "2026-01-02 03:04:05.006");
+    }
+
+    #[test]
+    fn time_of_day_is_the_local_time_and_survives_bad_input() {
+        let before = local_timestamp();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let after = local_timestamp();
+        let shown = time_of_day(now);
+        assert!(
+            [&before[11..19], &after[11..19]].contains(&shown.as_str()),
+            "{shown} is not at {before} or {after}"
+        );
+        assert_eq!(time_of_day(i64::MIN), "");
     }
 
     #[test]

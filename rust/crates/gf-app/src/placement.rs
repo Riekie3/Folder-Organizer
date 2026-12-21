@@ -47,6 +47,15 @@ pub fn window_px(metrics: FolderTileMetrics, scale: f64) -> (i32, i32) {
     )
 }
 
+/// The folder's plate, which is its window without the glow around it, in
+/// physical screen pixels (`PocController.PlateAt`).
+pub fn plate_at(x: i32, y: i32, metrics: FolderTileMetrics, scale: f64) -> RectInt {
+    let (ww, wh) = window_px(metrics, scale);
+    let pw = (metrics.plate_width * scale).round_ties_even() as i32;
+    let ph = (metrics.plate_height * scale).round_ties_even() as i32;
+    RectInt::new(x + (ww - pw) / 2, y + (wh - ph) / 2, pw, ph)
+}
+
 /// The folder's `Box` (art + label) in physical screen pixels for a window
 /// whose top-left is at `(x, y)` (`PocController.BoxAt`).
 pub fn box_at(x: i32, y: i32, metrics: FolderTileMetrics, scale: f64) -> RectInt {
@@ -393,6 +402,19 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_plate_is_the_window_without_its_glow() {
+        let metrics = FolderTileMetrics::for_folder_size(
+            gf_core::model::FolderSize::Medium,
+            FALLBACK_CELL_WIDTH_DIP,
+            FALLBACK_CELL_HEIGHT_DIP,
+        );
+        let (width, height) = window_px(metrics, 1.0);
+        let plate = plate_at(100, 200, metrics, 1.0);
+        assert_eq!((plate.left, plate.top), (120, 220));
+        assert_eq!((plate.width, plate.height), (width - 40, height - 40));
     }
 
     #[test]

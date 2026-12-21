@@ -12,6 +12,7 @@ use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use containers::{Border, BorderStyle, Grid, GridChild, ScrollView, Spacer, Stack, StackChild};
+pub(crate) use host::TOOLTIP_TIMER_ID;
 pub use host::WidgetHost;
 
 use crate::graphics::{Canvas, Rect};

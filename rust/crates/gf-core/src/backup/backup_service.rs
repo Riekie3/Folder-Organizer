@@ -17,7 +17,7 @@ use super::{BackupError, CaseInsensitiveMap, eq_ignore_case};
 use crate::config::{AppPaths, ConfigurationManager};
 use crate::folders::FolderManager;
 use crate::icons::ItemIconFiles;
-use crate::model::{FolderItem, new_id};
+use crate::model::{AppSettings, FolderItem, new_id};
 use crate::storage;
 
 /// Automatic pre-import/pre-reset backups beyond this many are pruned.
@@ -201,6 +201,24 @@ impl BackupService {
         write_zip_entry(&mut zip, "manifest.json", &manifest_bytes)?;
         zip.finish()?;
         Ok(())
+    }
+
+    /// Puts folders and settings back to the defaults after a safety backup.
+    /// Nothing is changed if that backup cannot be made. `start_with_windows`
+    /// is carried over, because the startup entry itself is not touched.
+    pub fn reset_to_defaults(
+        &self,
+        config_manager: &ConfigurationManager,
+        start_with_windows: bool,
+    ) -> Result<AppSettings, BackupError> {
+        self.create_auto_backup(config_manager, "reset")?;
+        config_manager.save_folders(&ConfigurationManager::create_default_folders())?;
+        let settings = AppSettings {
+            start_with_windows,
+            ..AppSettings::default()
+        };
+        config_manager.save_settings(&settings)?;
+        Ok(settings)
     }
 
     /// Creates an automatic pre-import/pre-reset backup and prunes old backups

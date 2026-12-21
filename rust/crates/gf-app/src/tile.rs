@@ -15,6 +15,8 @@ use gf_ui::anim::{ANIM_TICK_MS, ANIM_TIMER_ID, AnimationService, Animator};
 use gf_ui::geometry::{PathData, folder_glyphs};
 use gf_ui::graphics::{Brush, Canvas, Color, GradientStop, Rect, Transform2D};
 use gf_ui::text::{OutlinedTextStyle, TextAlign, TextStyle, measure_text};
+use gf_ui::theme::ThemeColors;
+use gf_ui::tooltip::HoverTip;
 use gf_ui::window::{CursorKind, MouseButton, WindowContext, WindowHandler};
 use gf_win::wic::{self, DecodedImage};
 
@@ -376,6 +378,9 @@ pub struct FolderTile {
     on_drag_end: Option<DragCallback>,
     on_context_menu: Option<ContextMenuCallback>,
     on_lost: Option<Box<dyn FnMut()>>,
+    /// Shows the folder's name, which the label may cut short.
+    tip: HoverTip,
+    theme: ThemeColors,
 }
 
 impl Drop for FolderTile {
@@ -422,6 +427,8 @@ impl FolderTile {
             on_drag_end: None,
             on_context_menu: None,
             on_lost: None,
+            tip: HoverTip::default(),
+            theme: ThemeColors::DARK,
         };
         tile.update_label();
         tile
@@ -519,6 +526,11 @@ impl FolderTile {
     }
 
     /// Updates animation settings live when changed in Settings.
+    /// Sets the colours of the tooltip.
+    pub fn set_theme(&mut self, theme: ThemeColors) {
+        self.theme = theme;
+    }
+
     pub fn set_animations(&mut self, settings: AnimationSettings) {
         self.animations.set_settings(settings);
     }
@@ -863,6 +875,7 @@ impl WindowHandler for FolderTile {
         } else {
             CursorKind::Arrow
         });
+        self.tip.set(ctx, inside.then_some(self.name.as_str()));
         if inside != self.is_hovered {
             self.is_hovered = inside;
             self.update_plate(Some(ctx));
@@ -870,6 +883,7 @@ impl WindowHandler for FolderTile {
     }
 
     fn mouse_down(&mut self, ctx: &WindowContext, button: MouseButton, _x: f32, _y: f32) {
+        self.tip.dismiss(ctx);
         if button == MouseButton::Left {
             self.press_cursor = ctx.cursor_pos_screen();
             let rect = ctx.window_rect_screen();
@@ -915,6 +929,7 @@ impl WindowHandler for FolderTile {
     }
 
     fn mouse_leave(&mut self, ctx: &WindowContext) {
+        self.tip.set(ctx, None);
         if !self.pressed && self.is_hovered {
             self.is_hovered = false;
             self.update_plate(Some(ctx));
@@ -933,6 +948,9 @@ impl WindowHandler for FolderTile {
     }
 
     fn timer(&mut self, ctx: &WindowContext, id: usize) {
+        if self.tip.timer(ctx, id, &self.theme) {
+            return;
+        }
         if id == ANIM_TIMER_ID && self.animator.tick(f64::from(ANIM_TICK_MS), Some(ctx)) {
             self.plate_opacity = self
                 .animator

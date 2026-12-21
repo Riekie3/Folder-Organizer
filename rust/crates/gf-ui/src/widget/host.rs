@@ -3,9 +3,9 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
 
-use crate::graphics::{Brush, Canvas, GradientStop, Rect};
-use crate::text::{TextStyle, measure_text};
+use crate::graphics::{Canvas, Rect};
 use crate::theme::ThemeColors;
+use crate::tooltip::{paint_tooltip, tooltip_size};
 use crate::window::{CursorKind, Modifiers, MouseButton, WindowContext};
 
 use super::{Constraints, Event, EventCtx, EventResponse, PaintCtx, Size, Widget, WidgetId};
@@ -105,15 +105,8 @@ impl WidgetHost {
     }
 
     fn paint_tooltip(&self, canvas: &mut Canvas<'_>, theme: &ThemeColors, text: &str) {
-        // Matches Controls.xaml ToolTip: CornerRadius 10, Padding 10,6, FontSize 12.5,
-        // Background ChromeMenu gradient, BorderBrush ChromeMenuBorder.
-        let style = TextStyle::body(12.5, theme.chrome_text).with_wrap(true);
         let max_text_w = (self.viewport.width() - 36.0).clamp(80.0, 280.0);
-        let metrics = measure_text(text, max_text_w, 200.0, &style);
-        let pad_x = 10.0;
-        let pad_y = 6.0;
-        let w = (metrics.width.ceil() + pad_x * 2.0).max(28.0);
-        let h = (metrics.height.ceil() + pad_y * 2.0).max(24.0);
+        let (w, h) = tooltip_size(text, max_text_w);
 
         let mut x = self.tooltip_anchor.0 + 12.0;
         let mut y = self.tooltip_anchor.1 + 18.0;
@@ -123,43 +116,7 @@ impl WidgetHost {
         if y + h > self.viewport.bottom - 6.0 {
             y = (self.tooltip_anchor.1 - h - 8.0).max(self.viewport.top + 6.0);
         }
-        let rect = Rect::from_xywh(x, y, w, h);
-
-        // Soft drop shadow (BlurRadius 14, ShadowDepth 3, Opacity 0.35 in Controls.xaml).
-        let shadow = Rect::from_xywh(x, y + 3.0, w, h);
-        canvas.fill_rounded_rect(shadow, 10.0, theme.chrome_shadow_color.with_alpha(0.28));
-
-        let stops = [
-            GradientStop::new(0.0, theme.chrome_menu_start),
-            GradientStop::new(1.0, theme.chrome_menu_end),
-        ];
-        let bg = Brush::LinearGradient {
-            start: (rect.left, rect.top),
-            end: (rect.left, rect.bottom),
-            stops: &stops,
-        };
-        canvas.fill_rounded_rect_brush(rect, 10.0, &bg);
-        canvas.draw_rounded_rect(
-            Rect::new(
-                rect.left + 0.5,
-                rect.top + 0.5,
-                rect.right - 0.5,
-                rect.bottom - 0.5,
-            ),
-            10.0,
-            theme.chrome_menu_border,
-            1.0,
-        );
-        canvas.draw_text(
-            text,
-            Rect::from_xywh(
-                rect.left + pad_x,
-                rect.top + pad_y,
-                w - pad_x * 2.0,
-                h - pad_y * 2.0,
-            ),
-            &style,
-        );
+        paint_tooltip(canvas, theme, text, Rect::from_xywh(x, y, w, h));
     }
 
     /// Sets keyboard focus explicitly, delivering `FocusLost` / `FocusGained`.

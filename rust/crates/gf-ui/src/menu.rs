@@ -55,6 +55,36 @@ const FONT_SIZE: f32 = 13.5;
 
 const SUBMENU_ARROW_PATH: &str = "M0,0 L5,5 L0,10";
 
+/// The space a menu picture gets, inside the 24 x 24 icon cell.
+const PICTURE_WIDTH: f32 = 20.0;
+const PICTURE_HEIGHT: f32 = 17.0;
+
+type PaintPicture = dyn Fn(&mut Canvas<'_>, Rect);
+
+/// Draws a small picture beside a menu entry, into the rectangle it is given.
+#[derive(Clone)]
+pub struct MenuPicture(Rc<PaintPicture>);
+
+impl MenuPicture {
+    pub fn new(paint: impl Fn(&mut Canvas<'_>, Rect) + 'static) -> Self {
+        Self(Rc::new(paint))
+    }
+}
+
+impl std::fmt::Debug for MenuPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MenuPicture")
+    }
+}
+
+impl PartialEq for MenuPicture {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MenuPicture {}
+
 /// One entry in a custom glass context menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GlassMenuItem {
@@ -64,6 +94,7 @@ pub enum GlassMenuItem {
         checkable: bool,
         checked: bool,
         enabled: bool,
+        picture: Option<MenuPicture>,
     },
     Submenu {
         label: String,
@@ -81,6 +112,7 @@ impl GlassMenuItem {
             checkable: false,
             checked: false,
             enabled: true,
+            picture: None,
         }
     }
 
@@ -91,6 +123,7 @@ impl GlassMenuItem {
             checkable: false,
             checked: false,
             enabled,
+            picture: None,
         }
     }
 
@@ -101,7 +134,16 @@ impl GlassMenuItem {
             checkable: true,
             checked,
             enabled: true,
+            picture: None,
         }
+    }
+
+    /// Shows `picture` beside this entry. Only actions have one.
+    pub fn with_picture(mut self, picture: MenuPicture) -> Self {
+        if let Self::Action { picture: slot, .. } = &mut self {
+            *slot = Some(picture);
+        }
+        self
     }
 
     pub fn submenu(label: impl Into<String>, items: Vec<GlassMenuItem>) -> Self {
@@ -144,6 +186,10 @@ impl MenuPanelLayout {
                     checkable: true,
                     ..
                 } | GlassMenuItem::Action { checked: true, .. }
+                    | GlassMenuItem::Action {
+                        picture: Some(_),
+                        ..
+                    }
             )
         });
         let has_arrow_col = items.iter().any(GlassMenuItem::is_submenu);
@@ -435,6 +481,7 @@ impl WindowHandler for GlassMenuPanel {
                     label,
                     checked,
                     enabled,
+                    picture,
                     ..
                 } => {
                     let highlighted = *enabled
@@ -444,6 +491,15 @@ impl WindowHandler for GlassMenuPanel {
                     }
                     let alpha = if *enabled { 1.0 } else { 0.45 };
                     let ink = self.theme.chrome_text.with_alpha(alpha);
+                    if let Some(picture) = picture {
+                        let picture_rect = Rect::from_xywh(
+                            rect.left + ROW_PAD_X + (CHECK_COL_WIDTH - PICTURE_WIDTH) * 0.5,
+                            rect.top + (rect.height() - PICTURE_HEIGHT) * 0.5,
+                            PICTURE_WIDTH,
+                            PICTURE_HEIGHT,
+                        );
+                        (picture.0)(canvas, picture_rect);
+                    }
                     if self.layout.has_check_col && *checked {
                         let icon_rect = Rect::from_xywh(
                             rect.left + ROW_PAD_X + 4.0,

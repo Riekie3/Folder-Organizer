@@ -5,7 +5,9 @@
 use gf_core::layout::MonitorDescriptor;
 use gf_core::model::{FolderDef, FolderSize};
 use gf_ui::dialogs::{GlassMessageBoxOptions, GlassMessageButtons, GlassMessageKind};
-use gf_ui::menu::GlassMenuItem;
+use gf_ui::menu::{GlassMenuItem, MenuPicture};
+
+use crate::tile::FolderIconView;
 
 pub const MENU_CMD_OPEN: u32 = 1;
 pub const MENU_CMD_RENAME: u32 = 2;
@@ -25,6 +27,7 @@ pub const MENU_CMD_GLYPH_BASE: u32 = 500;
 pub const MENU_CMD_MOVE_MONITOR_BASE: u32 = 1000;
 
 pub const FOLDER_GLYPHS: &[&str] = &[
+    "Folder",
     "Briefcase",
     "Gamepad",
     "Play",
@@ -32,7 +35,6 @@ pub const FOLDER_GLYPHS: &[&str] = &[
     "Code",
     "Palette",
     "Document",
-    "Folder",
 ];
 
 /// Builds the menu for `folder`; `home_monitor` is the key of the monitor it
@@ -55,7 +57,18 @@ pub fn build_tile_menu(
             } else {
                 glyph
             };
-            GlassMenuItem::checkable(id, label, !has_picture && folder.glyph == glyph)
+            let preview = FolderIconView::from_folder(&FolderDef {
+                color_a: folder.color_a.clone(),
+                color_b: folder.color_b.clone(),
+                style: folder.style,
+                glyph: glyph.to_owned(),
+                ..FolderDef::default()
+            });
+            GlassMenuItem::checkable(id, label, !has_picture && folder.glyph == glyph).with_picture(
+                MenuPicture::new(move |canvas, rect| {
+                    preview.paint(canvas, rect);
+                }),
+            )
         })
         .collect();
     icon_items.push(GlassMenuItem::Separator);
@@ -120,4 +133,40 @@ pub fn delete_folder_question(message: &str) -> GlassMessageBoxOptions<'_> {
         .with_kind(GlassMessageKind::Warning)
         .with_labels("Delete", "Cancel")
         .with_danger_yes(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_icon_lists_the_plain_folder_first_with_a_picture_of_each_choice() {
+        let folder = FolderDef {
+            glyph: "Gear".to_owned(),
+            ..FolderDef::default()
+        };
+        let menu = build_tile_menu(&folder, &[], None);
+        let choices: Vec<_> = menu
+            .iter()
+            .filter_map(|item| match item {
+                GlassMenuItem::Submenu { items, .. } => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|item| match item {
+                GlassMenuItem::Action {
+                    id,
+                    label,
+                    checked,
+                    picture: Some(_),
+                    ..
+                } => Some((*id, label.as_str(), *checked)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(choices.len(), FOLDER_GLYPHS.len());
+        assert_eq!(choices[0], (MENU_CMD_GLYPH_BASE, "Plain folder", false));
+        assert_eq!(choices[4], (MENU_CMD_GLYPH_BASE + 4, "Gear", true));
+        assert_eq!(FOLDER_GLYPHS[4], "Gear");
+    }
 }

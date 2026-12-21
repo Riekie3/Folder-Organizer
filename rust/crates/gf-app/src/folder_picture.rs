@@ -1,18 +1,27 @@
-//! Pictures shown in place of a drawn folder (`PocController.ChooseFolderPicture`).
-//! The chosen file is only ever decoded as an image; the app keeps its own copy.
+//! Pictures the user chooses: for a folder (`PocController.ChooseFolderPicture`)
+//! and for an item (`FolderPopup.ChangeItemIcon`). The chosen file is only ever
+//! decoded as an image; the app keeps its own copy.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gf_core::icons::ItemIconFiles;
 use gf_core::log::DiagnosticService;
+use gf_core::model::FolderItem;
 use gf_ui::appearance::AppearanceService;
-use gf_ui::dialogs::{GlassMessageBox, GlassMessageBoxOptions, GlassMessageKind};
+use gf_ui::dialogs::{
+    GlassMessageBox, GlassMessageBoxOptions, GlassMessageButtons, GlassMessageKind,
+    GlassMessageResult,
+};
+use gf_win::shell::dialogs::{change_item_icon_options, pick_open_paths};
 use gf_win::wic::max_frame_dimension;
 use windows::Win32::Foundation::HWND;
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
 /// C# `MaxPictureBytes`.
 const MAX_PICTURE_MB: u64 = 10;
+
+const NO_PICTURE: &str = "The file has no picture in it.";
 
 /// Checks that `source` is small enough and really is a picture.
 pub fn check(source: &Path) -> Result<(), String> {
@@ -25,7 +34,7 @@ pub fn check(source: &Path) -> Result<(), String> {
     }
     match max_frame_dimension(source) {
         Ok(pixels) if pixels > 0 => Ok(()),
-        _ => Err("The file has no picture in it.".to_owned()),
+        _ => Err(NO_PICTURE.to_owned()),
     }
 }
 
@@ -63,11 +72,82 @@ pub fn report_rejected(
     );
 }
 
+/// Asks for a picture for `item` and returns the app's own copy of it, or
+/// `None` if the user cancelled or the picture can't be used.
+pub fn pick_item_icon(
+    owner: HWND,
+    item: &FolderItem,
+    dir: &Path,
+    appearance: &AppearanceService,
+    log: &DiagnosticService,
+) -> Option<PathBuf> {
+    let reject = |reason: &str| {
+        log.log_warn(
+            &format!("Icon for '{}' rejected: {reason}", item.display_name),
+            None,
+        );
+        report_rejected(Some(owner), appearance, None, reason);
+    };
+    let picked = pick_open_paths(Some(owner), &change_item_icon_options(&item.display_name));
+    let source = match picked {
+        Ok(paths) => paths.into_iter().next()?,
+        Err(error) => {
+            reject(&error.message());
+            return None;
+        }
+    };
+    let copy = match ItemIconFiles::store(&source, &item.id, dir) {
+        Ok(copy) => copy,
+        Err(error) => {
+            reject(&error.to_string());
+            return None;
+        }
+    };
+    let approved = match max_frame_dimension(&copy) {
+        Ok(pixels) if pixels > 0 => {
+            pixels >= ItemIconFiles::MIN_RECOMMENDED_PIXELS as u32
+                || GlassMessageBox::show(
+                    Some(owner),
+                    appearance,
+                    &GlassMessageBoxOptions::new("Small picture", &small_picture_message(pixels))
+                        .with_buttons(GlassMessageButtons::YesNo)
+                        .with_kind(GlassMessageKind::Question)
+                        .with_labels("Use it", "Cancel"),
+                ) == GlassMessageResult::Yes
+        }
+        _ => {
+            reject(NO_PICTURE);
+            false
+        }
+    };
+    if approved {
+        Some(copy)
+    } else {
+        ItemIconFiles::delete_copy(copy.to_str(), dir);
+        None
+    }
+}
+
+fn small_picture_message(pixels: u32) -> String {
+    format!(
+        "This picture is only {pixels} px across, so it may look soft.\n\n{}\n\nUse it anyway?",
+        ItemIconFiles::RECOMMENDATION_TEXT
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gf_win::com::ComApartment;
     use gf_win::wic::encode_png_pbgra;
+
+    #[test]
+    fn a_small_picture_is_explained_with_its_size_and_the_recommendation() {
+        let message = small_picture_message(48);
+        assert!(message.starts_with("This picture is only 48 px across"));
+        assert!(message.contains(ItemIconFiles::RECOMMENDATION_TEXT));
+        assert!(message.ends_with("Use it anyway?"));
+    }
 
     #[test]
     fn only_real_pictures_within_the_limit_are_copied() {
