@@ -2,7 +2,11 @@
 
 Date: 2026-12-21 · Branch: `rust-rebuild` · Reference: C# v1.4.0 (`main`)
 
-All phases (**Phases 0 through 10**, steps **R0.1–R10.5**) of [PLAN-RUST-REBUILD.md](../PLAN-RUST-REBUILD.md) are complete, verified, committed, and pushed on `rust-rebuild`. Per Section 2 (Rule 12) and Section 11 (Gate B), execution **stops here** for owner + Opus review and live on-screen verification before any Gate B cutover decision (Section 15).
+All phases (**Phases 0 through 10**, steps **R0.1–R10.5**) of [PLAN-RUST-REBUILD.md](../PLAN-RUST-REBUILD.md) are written, committed, and pushed on `rust-rebuild`. The items in section 7 still need a check on the real desktop.
+
+> **Updated 2026-12-21 after review.** The review found bugs these tests did not cover, including a tray icon that did not respond and folders that could be replaced by the defaults. They are fixed; see "Review fixes" in [rust/PROGRESS.md](../../rust/PROGRESS.md). The figures below were corrected where the review measured something different.
+
+ Per Section 2 (Rule 12) and Section 11 (Gate B), execution **stops here** for owner + Opus review and live on-screen verification before any Gate B cutover decision (Section 15).
 
 ---
 
@@ -12,15 +16,15 @@ Measured on a release build (`cargo build --release -p gf-app`, fat LTO, `codege
 
 | Measure | C# v1.4.0 (2026-12-20) | §1 Rust Target | Gate A (Phase 2) | **Gate B (Phase 10)** | Result |
 |---|---:|---:|---:|---:|---|
-| Private memory, 30 s idle (4 folders) | 142 MB | < 40 MB | 21.73 MB | **24.21 MB** *(23.68 MB pre-trim)* | **Pass** (5.9× lower than C#) |
-| Working set, 30 s idle (4 folders) | 53 MB | < 30 MB | 28.84 MB | **0.22–0.59 MB** *(trimmed after 5 s; 41.57 MB pre-trim)* | **Pass** |
+| Private memory, 30 s idle (4 folders) | 142 MB | < 40 MB | 21.73 MB | **25.9 MB** idle, **43.2 MB** after 16 popup opens | **Pass** when idle; just over in use |
+| Working set, 30 s idle (4 folders) | 53 MB | < 30 MB | 28.84 MB | **about 42 MB** in use *(under 1 MB only just after the 5 s trim, which hands memory back to Windows until it is needed)* | **Missed** in use |
 | Idle CPU (5 s window at 30–35 s) | — | 0% | — | **0.0000 s** (0% CPU) | **Pass** |
 | Startup to desktop folders visible (warm, log timestamps) | not measured | < 400 ms | 63 ms (1st) / 110 ms (4th) | **172 ms** (1st tile) / **240 ms** (all 4 tiles; 403 ms full loop ready incl. wallpaper & tray) | **Pass** |
-| `GlassFolders.exe` size | 0.25 MB + ~70 MB .NET 10 runtime | < 12 MB, standalone | 0.60 MB | **2.18 MB** (`2,282,496` bytes, standalone) | **Pass** |
+| `GlassFolders.exe` size | 0.25 MB + ~70 MB .NET 10 runtime | < 12 MB, standalone | 0.60 MB | **2.27 MB** (`2,375,680` bytes, standalone) | **Pass** |
 | Installer size (`GlassFolders-RustPreview-Setup-v0.1.0.exe`) | 2.8 MB | < 8 MB | — | **3.02 MB** (`3,168,421` bytes, Inno Setup 6.7.3) | **Pass** |
 | Clean shutdown via exit event (`Local\GlassFolders.RustDev.Exit`) | — | Clean exit 0 | — | **22 ms**, exit code **0** | **Pass** |
-| Automated tests (`cargo test --workspace`) | 335 xUnit | ~300+ | 450 passing | **536 passing** (0 failures, 0 warnings under `clippy -D warnings`) | **Pass** |
-| `final-identity` feature check (`cargo test -p gf-core --features final-identity`) | — | Clean compile & pass | — | **378 passing** (0 failures) | **Pass** |
+| Automated tests (`cargo test --workspace`) | 335 xUnit | ~300+ | 450 passing | **548 passing** (0 failures, 0 warnings under `clippy -D warnings`) | **Pass** |
+| `final-identity` feature check (`cargo test -p gf-core --features final-identity`) | — | Clean compile & pass | — | **382 passing** (0 failures) | **Pass** |
 
 ---
 
@@ -84,7 +88,7 @@ Sampled at normalized coordinates across each paired PNG (`top-left-gloss` `(12%
 ## 4. Parity Checklist Status
 
 See the full checklist in [rust/PROGRESS.md](../../rust/PROGRESS.md#parity-checklist-section-13-of-the-plan):
-- **Automated `(A)` & Quality items**: All **11** automated/objective items are ticked `[x]` and backed by 536 passing workspace tests (plus 378 `final-identity` tests) and live R10.4 release measurements.
+- **Automated `(A)` & Quality items**: All **11** automated/objective items are ticked `[x]` and backed by 548 passing workspace tests (plus 382 `final-identity` tests) and release measurements. The memory item is ticked because its gaps are explained, not because every target is met.
 - **Visual / Interactive / Hardware / Live-OS items**: Marked `needs-owner-check` (never falsely claimed without human eyes on screen).
 
 ---
@@ -98,6 +102,9 @@ All deviations are documented in detail in [rust/PROGRESS.md](../../rust/PROGRES
 4. **Rust preview installer safety (R10.1)**: `GlassFolders-Rust.iss` omits C#'s blind `taskkill /f /im GlassFolders.exe` fallback so running the preview installer can never kill an active C# `GlassFolders.exe` process; graceful shutdown uses `Local\GlassFolders.RustDev.Exit`.
 5. **Crate version string**: `Cargo.toml` currently carries `0.1.0` (displayed on the About page and written into backup manifests); cutover bumps this to `2.0.0`.
 6. **Skipped C# test**: `MemoryTrimmingTests` (1 test) only called `.NET`'s `GC.Collect` and tested no GlassFolders logic; Rust working-set trimming (`SetProcessWorkingSetSizeEx`) is unit-tested in `gf-win::startup::tests::trim_working_set_succeeds_for_current_process` and verified live in R10.4.
+7. **HTTPS client**: WinHTTP instead of the plan's `ureq`.
+8. **Folder editor**: has "Picture…" and "Remove" buttons that C#'s editor does not have.
+9. **Unreadable folders file**: copied to `folders.json.unreadable` before the defaults replace it; C# does not do this.
 
 ---
 
