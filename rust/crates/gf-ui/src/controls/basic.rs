@@ -706,6 +706,7 @@ pub struct ToggleSwitch {
     label: String,
     checked: bool,
     enabled: bool,
+    enabled_cell: Option<Rc<Cell<bool>>>,
     tooltip: Option<String>,
     on_change: Option<Box<dyn FnMut(bool)>>,
     bounds: Rect,
@@ -724,10 +725,20 @@ impl ToggleSwitch {
             label: label.into(),
             checked,
             enabled: true,
+            enabled_cell: None,
             tooltip: None,
             on_change: None,
             bounds: Rect::default(),
         }
+    }
+
+    pub fn with_enabled_cell(mut self, cell: Rc<Cell<bool>>) -> Self {
+        self.enabled_cell = Some(cell);
+        self
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled && self.enabled_cell.as_ref().is_none_or(|c| c.get())
     }
 
     pub fn with_enabled(mut self, enabled: bool) -> Self {
@@ -758,7 +769,7 @@ impl ToggleSwitch {
     }
 
     fn toggle(&mut self) {
-        if !self.enabled {
+        if !self.is_enabled() {
             return;
         }
         self.checked = !self.checked;
@@ -774,11 +785,11 @@ impl Widget for ToggleSwitch {
     }
 
     fn enabled(&self) -> bool {
-        self.enabled
+        self.is_enabled()
     }
 
     fn focusable(&self) -> bool {
-        self.enabled
+        self.is_enabled()
     }
 
     fn measure(&mut self, constraints: Constraints) -> Size {
@@ -808,7 +819,7 @@ impl Widget for ToggleSwitch {
     }
 
     fn cursor(&self, _x: f32, _y: f32) -> CursorKind {
-        if self.enabled {
+        if self.is_enabled() {
             CursorKind::Hand
         } else {
             CursorKind::Arrow
@@ -820,9 +831,10 @@ impl Widget for ToggleSwitch {
     }
 
     fn paint(&self, ctx: &mut PaintCtx<'_, '_>) {
-        let hovered = self.enabled && ctx.is_hovered(self.id);
-        let focused = self.enabled && ctx.is_focused(self.id);
-        let op = if self.enabled { 1.0 } else { 0.45 };
+        let enabled = self.is_enabled();
+        let hovered = enabled && ctx.is_hovered(self.id);
+        let focused = enabled && ctx.is_focused(self.id);
+        let op = if enabled { 1.0 } else { 0.45 };
         let t = ctx.theme;
 
         let track_left = (self.bounds.right - Self::TRACK_W).max(self.bounds.left);
@@ -886,7 +898,7 @@ impl Widget for ToggleSwitch {
     }
 
     fn on_event(&mut self, event: &Event, _ctx: &mut EventCtx<'_>) -> EventResponse {
-        if !self.enabled {
+        if !self.is_enabled() {
             return EventResponse::IGNORED;
         }
         match *event {

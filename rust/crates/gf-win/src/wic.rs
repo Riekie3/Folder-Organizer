@@ -67,6 +67,30 @@ pub fn decode_image_pbgra(path: &Path, target_width: Option<u32>) -> Result<Deco
             WICDecodeMetadataCacheOnLoad,
         )
     }?;
+    decode_first_frame_pbgra(&factory, &decoder, target_width)
+}
+
+/// Decodes an in-memory image buffer (PNG, ICO, JPG, BMP, GIF, TIFF) into
+/// top-down 32-bit premultiplied BGRA. When `target_width` is `Some(w)`, scales
+/// uniformly preserving aspect ratio.
+pub fn decode_image_bytes_pbgra(bytes: &[u8], target_width: Option<u32>) -> Result<DecodedImage> {
+    let factory = create_factory()?;
+    // SAFETY: creates an empty WIC stream bound to the live factory.
+    let stream = unsafe { factory.CreateStream() }?;
+    // SAFETY: `bytes` remains alive for the full duration of decoding below.
+    unsafe { stream.InitializeFromMemory(bytes) }?;
+    // SAFETY: `stream` is initialized with `bytes`; metadata is cached on load.
+    let decoder = unsafe {
+        factory.CreateDecoderFromStream(&stream, ptr::null(), WICDecodeMetadataCacheOnLoad)
+    }?;
+    decode_first_frame_pbgra(&factory, &decoder, target_width)
+}
+
+fn decode_first_frame_pbgra(
+    factory: &IWICImagingFactory,
+    decoder: &windows::Win32::Graphics::Imaging::IWICBitmapDecoder,
+    target_width: Option<u32>,
+) -> Result<DecodedImage> {
     // SAFETY: frame 0 always exists on valid decoded images.
     let frame = unsafe { decoder.GetFrame(0) }?;
     let mut src_w = 0u32;

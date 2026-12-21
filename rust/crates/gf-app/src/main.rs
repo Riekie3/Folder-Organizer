@@ -24,6 +24,7 @@ mod placement;
 mod popup;
 mod recovery;
 mod samples;
+mod settings;
 mod tile;
 mod wallpaper;
 
@@ -35,9 +36,11 @@ use std::time::{Duration, Instant};
 use args::CommandLine;
 use desktop::{DesktopHost, DesktopHostKind, DesktopSurface, create_desktop_host};
 use folder_editor::FolderEditorDialog;
+use gf_core::backup::{BackupService, ImportMode, ImportPlanner};
 use gf_core::config::{AppPaths, ConfigurationManager};
 use gf_core::folders::FolderManager;
 use gf_core::icons::ItemIconFiles;
+use gf_core::launch::{LaunchRequest, Launcher};
 use gf_core::layout::{
     DesktopGrid, FolderTileMetrics, MonitorDisplacementManager, RectInt, TileLayout,
     TileLayoutStore,
@@ -65,7 +68,8 @@ use gf_win::message_window::{
 };
 use gf_win::shell::dialogs::{
     add_applications_options, add_files_options, add_folders_options, change_item_icon_options,
-    choose_folder_picture_options, pick_open_paths, popup_add_items_options,
+    choose_folder_picture_options, export_backup_options, pick_open_paths, pick_save_path,
+    popup_add_items_options, restore_backup_options,
 };
 use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
@@ -82,6 +86,7 @@ use placement::{
 };
 use popup::{FolderPopup, PopupItemAction};
 use recovery::{ExplorerRecoveryDriver, RECOVERY_TIMER_ID, verify_all_surfaces};
+use settings::{SettingsEvent, SettingsModel, SettingsPage, SettingsWindow};
 use tile::{FALLBACK_CELL_HEIGHT_DIP, FALLBACK_CELL_WIDTH_DIP, FolderTile};
 use wallpaper::{BACKDROP_REFRESH_DELAY_MS, BACKDROP_REFRESH_TIMER_ID, WallpaperService};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -109,6 +114,8 @@ const WM_APP_POPUP_DROP_LEAVE: u32 = WM_APP + 0x22;
 const WM_APP_POPUP_FILES_DROPPED: u32 = WM_APP + 0x23;
 const WM_APP_POPUP_ADD_ITEMS: u32 = WM_APP + 0x24;
 const WM_APP_POPUP_ITEM_ACTION: u32 = WM_APP + 0x25;
+const WM_APP_SETTINGS_EVENT: u32 = WM_APP + 0x26;
+const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 0x27;
 
 const MENU_CMD_OPEN: u32 = 1;
 const MENU_CMD_RENAME: u32 = 2;
@@ -311,10 +318,10 @@ fn run_ui(
     let config = Arc::new(ConfigurationManager::new(Some(paths.base_app_data_dir())));
     let mut folder_manager = FolderManager::new(Arc::clone(&config));
     folder_manager.set_item_icons_directory(paths.item_icons_dir());
-    let settings = config.load_settings();
+    let mut settings = config.load_settings();
     let folders = select_visible_folders(&folder_manager);
-    let grid = PopupGrid::from_settings(&settings);
-    let appearance = GlassAppearance::from_settings(&settings);
+    let mut grid = PopupGrid::from_settings(&settings);
+    let mut appearance = GlassAppearance::from_settings(&settings);
     let mut appearance_service = AppearanceService::new();
     appearance_service.apply(&settings);
     let mut anim_service = AnimationService::new();
@@ -387,6 +394,8 @@ fn run_ui(
     }
     let mut recovery = ExplorerRecoveryDriver::new(Arc::clone(&log), Some(dispatch_hwnd), None);
     let mut active_popup: Option<ActivePopup> = None;
+    let mut active_settings: Option<SettingsWindow> = None;
+    let mut pending_settings_page: Option<SettingsPage> = None;
     let mut last_popup_closed: Option<(usize, Instant)> = None;
 
     log.log_info("Hidden message window created; entering the message loop");
@@ -1416,10 +1425,13 @@ fn run_ui(
                                 }
                             }
                             MENU_CMD_SETTINGS => {
-                                log.log_debug(&format!(
-                                    "Menu action {cmd} for '{}' wired in Phase 7/8 dialogs",
-                                    folder.name
-                                ));
+                                pending_settings_page = Some(SettingsPage::General);
+                                let _ = post_message(
+                                    dispatch_hwnd,
+                                    WM_APP_OPEN_SETTINGS,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
                             }
                             MENU_CMD_DELETE => {
                                 let msg = format!(
@@ -1750,6 +1762,485 @@ fn run_ui(
                 }
             }
         }
+        WM_APP_OPEN_SETTINGS => {
+            let target_page = pending_settings_page
+                .take()
+                .unwrap_or(SettingsPage::General);
+            if let Some(win) = active_settings.as_ref() {
+                win.show_page(target_page, &anim_service);
+                win.bring_to_front();
+            } else {
+                let mut model = SettingsModel::new(settings.clone(), env!("CARGO_PKG_VERSION"));
+                model.start_with_windows = settings.start_with_windows;
+                model.monitors = monitor_service.monitors().to_vec();
+                model.folders = folder_manager.folders().to_vec();
+                model.recovery_state = recovery.state();
+                model.recovery_last_event = recovery.last_event_message().to_owned();
+                model.reattach_count = recovery.reattach_count();
+                model.active_page = target_page;
+                match SettingsWindow::open(
+                    model,
+                    &appearance_service,
+                    dispatch_hwnd,
+                    WM_APP_SETTINGS_EVENT,
+                ) {
+                    Ok(win) => active_settings = Some(win),
+                    Err(err) => {
+                        log.log_error("Could not open Settings window", Some(&err.to_string()))
+                    }
+                }
+            }
+        }
+        WM_APP_SETTINGS_EVENT => {
+            let events = active_settings
+                .as_ref()
+                .map(|w| w.drain_events(&anim_service))
+                .unwrap_or_default();
+            for ev in events {
+                match ev {
+                    SettingsEvent::LivePreview(preview) => {
+                        appearance_service.apply(&preview);
+                        if let Some(w) = active_settings.as_ref() {
+                            w.apply_appearance(
+                                appearance_service.glass(),
+                                appearance_service.is_light(),
+                                appearance_service.is_glass_allowed(),
+                            );
+                        }
+                    }
+                    SettingsEvent::SaveSettings(updated) => {
+                        settings = updated;
+                        let _ = config.save_settings(&settings);
+                        grid = PopupGrid::from_settings(&settings);
+                        appearance = GlassAppearance::from_settings(&settings);
+                        appearance_service.apply(&settings);
+                        anim_service.set_settings(settings.animation.clone());
+                        log.set_current_log_level(DiagnosticService::level_for(Some(
+                            &settings.log_level,
+                        )));
+                        if let Some(w) = active_settings.as_ref() {
+                            w.apply_appearance(
+                                appearance_service.glass(),
+                                appearance_service.is_light(),
+                                appearance_service.is_glass_allowed(),
+                            );
+                        }
+                        for surface in &tile_surfaces {
+                            if let Some(win) = surface.window()
+                                && let Some(folder) = folder_manager.get_folder(surface.id())
+                            {
+                                let _ = win.with_handler::<FolderTile, _>(|t| {
+                                    let m = t.metrics();
+                                    t.set_animations(settings.animation.clone());
+                                    t.apply(folder, m, settings.show_item_count);
+                                });
+                                win.invalidate();
+                            }
+                        }
+                    }
+                    SettingsEvent::ToggleStartup(enable) => {
+                        settings.start_with_windows = enable;
+                        let _ = config.save_settings(&settings);
+                        log.log_info(&format!("Start with Windows set to {enable}"));
+                    }
+                    SettingsEvent::NewFolder => {
+                        let owner = active_settings.as_ref().map(SettingsWindow::hwnd);
+                        if let Some(res) = FolderEditorDialog::show(
+                            owner,
+                            &appearance_service,
+                            None,
+                            folder_manager.folders().len(),
+                        ) {
+                            let created = folder_manager.create_folder(
+                                &res.name,
+                                Some(&res.color_a),
+                                Some(&res.color_b),
+                                &res.glyph,
+                                0,
+                                0,
+                            );
+                            let _ = folder_manager.set_folder_size(&created.id, res.size);
+                            let _ = folder_manager.set_folder_style(&created.id, res.style);
+                            if let Some(src_str) = res.custom_icon_path.as_deref()
+                                && !src_str.is_empty()
+                            {
+                                let src = Path::new(src_str);
+                                let dir = paths.folder_icons_dir();
+                                let _ = std::fs::create_dir_all(&dir);
+                                let ext = src
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .map(|s| format!(".{}", s.to_ascii_lowercase()))
+                                    .unwrap_or_else(|| ".png".to_owned());
+                                let stamp = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0);
+                                let dst = dir.join(format!("{}-{stamp}{ext}", created.id));
+                                if std::fs::copy(src, &dst).is_ok() {
+                                    let _ = folder_manager.set_custom_icon(
+                                        &created.id,
+                                        Some(dst.to_string_lossy().as_ref()),
+                                    );
+                                }
+                            }
+                            if let Some(updated) = folder_manager.get_folder(&created.id).cloned() {
+                                add_single_desktop_tile(
+                                    host.as_mut(),
+                                    &updated,
+                                    &settings,
+                                    &mut folder_manager,
+                                    &mut tile_layout,
+                                    &layout_store,
+                                    &monitor_service,
+                                    &mut displacement,
+                                    &mut wallpaper_service,
+                                    &mut tile_surfaces,
+                                    &mut drop_registrations,
+                                    &mut cell_dip,
+                                    dispatch_hwnd,
+                                    TileEventQueues {
+                                        pending_drops: Arc::clone(&pending_drops),
+                                        pending_drag_move: Arc::clone(&pending_drag_move),
+                                        pending_drag_end: Arc::clone(&pending_drag_end),
+                                        pending_context_menu: Arc::clone(&pending_context_menu),
+                                    },
+                                    &log,
+                                );
+                            }
+                            if let Some(w) = active_settings.as_ref() {
+                                let list = folder_manager.folders().to_vec();
+                                w.sync_model(|m| m.folders = list);
+                            }
+                        }
+                    }
+                    SettingsEvent::RecoverNow => {
+                        recovery.recover_now();
+                        if let Some(w) = active_settings.as_ref() {
+                            let st = recovery.state();
+                            let msg = recovery.last_event_message().to_owned();
+                            let count = recovery.reattach_count();
+                            w.sync_model(|m| {
+                                m.recovery_state = st;
+                                m.recovery_last_event = msg;
+                                m.reattach_count = count;
+                            });
+                        }
+                    }
+                    SettingsEvent::OpenLogs => {
+                        let req = LaunchRequest {
+                            file_name: "explorer.exe".to_owned(),
+                            arguments: Some(paths.logs_dir().to_string_lossy().into_owned()),
+                            working_directory: None,
+                        };
+                        let _ = ShellLauncher.launch(&req);
+                    }
+                    SettingsEvent::ExportBackup => {
+                        let owner = active_settings.as_ref().map(SettingsWindow::hwnd);
+                        let today = format!(
+                            "GlassFolders-Backup-{}.zip",
+                            LocalTimeClock::today_compact()
+                        );
+                        if let Ok(Some(dest)) = pick_save_path(owner, &export_backup_options(today))
+                        {
+                            let keys: Vec<String> = monitor_service
+                                .monitors()
+                                .iter()
+                                .map(|m| m.key.clone())
+                                .collect();
+                            let svc = BackupService::new(Some(&paths.backups_dir()));
+                            match svc.export(
+                                &dest,
+                                &config,
+                                Some(&keys),
+                                Some(&paths.icon_cache_dir()),
+                            ) {
+                                Ok(()) => {
+                                    GlassMessageBox::show(
+                                        owner,
+                                        &appearance_service,
+                                        &GlassMessageBoxOptions::new(
+                                            "Export complete",
+                                            "Your backup was saved.",
+                                        )
+                                        .with_kind(GlassMessageKind::Success),
+                                    );
+                                }
+                                Err(err) => {
+                                    log.log_error("Export backup failed", Some(&err.to_string()));
+                                    let msg = format!("The backup could not be saved.\n\n{err}");
+                                    GlassMessageBox::show(
+                                        owner,
+                                        &appearance_service,
+                                        &GlassMessageBoxOptions::new("Export failed", &msg)
+                                            .with_kind(GlassMessageKind::Error),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    SettingsEvent::ImportBackup => {
+                        let owner = active_settings.as_ref().map(SettingsWindow::hwnd);
+                        if let Ok(picked) = pick_open_paths(owner, &restore_backup_options())
+                            && let Some(zip_path) = picked.first()
+                        {
+                            match ImportPlanner::create_plan(zip_path, &folder_manager) {
+                                Ok(mut plan) => {
+                                    let created_short = plan
+                                        .manifest
+                                        .created_at
+                                        .get(..16)
+                                        .unwrap_or(&plan.manifest.created_at)
+                                        .replace('T', " ");
+                                    let message = format!(
+                                        "This backup holds {} folders and {} items, made on {} on {}.\n\nReplace swaps your current folders for these. Merge adds these next to your current ones.\n\nA safety backup of your current setup is made first.",
+                                        plan.total_folders(),
+                                        plan.total_items(),
+                                        plan.manifest.machine_name,
+                                        created_short
+                                    );
+                                    let answer = GlassMessageBox::show(
+                                        owner,
+                                        &appearance_service,
+                                        &GlassMessageBoxOptions::new("Restore backup", &message)
+                                            .with_buttons(GlassMessageButtons::YesNoCancel)
+                                            .with_kind(GlassMessageKind::Question)
+                                            .with_labels("Replace", "Merge"),
+                                    );
+                                    if matches!(
+                                        answer,
+                                        GlassMessageResult::Yes | GlassMessageResult::No
+                                    ) {
+                                        let mode = if answer == GlassMessageResult::Yes {
+                                            ImportMode::Replace
+                                        } else {
+                                            ImportMode::Merge
+                                        };
+                                        let svc = BackupService::new(Some(&paths.backups_dir()));
+                                        match svc.apply_import(
+                                            &mut plan,
+                                            mode,
+                                            &config,
+                                            &mut folder_manager,
+                                        ) {
+                                            Ok(()) => {
+                                                settings = config.load_settings();
+                                                grid = PopupGrid::from_settings(&settings);
+                                                appearance =
+                                                    GlassAppearance::from_settings(&settings);
+                                                appearance_service.apply(&settings);
+                                                anim_service
+                                                    .set_settings(settings.animation.clone());
+                                                active_popup = None;
+                                                drop_registrations.clear();
+                                                for s in &mut tile_surfaces {
+                                                    s.dispose();
+                                                }
+                                                displacement = MonitorDisplacementManager::new();
+                                                let vis = select_visible_folders(&folder_manager);
+                                                let (new_s, new_d, new_cell) = create_desktop_tiles(
+                                                    host.as_mut(),
+                                                    &vis,
+                                                    &settings,
+                                                    &mut folder_manager,
+                                                    &mut tile_layout,
+                                                    &layout_store,
+                                                    &monitor_service,
+                                                    &mut displacement,
+                                                    dispatch_hwnd,
+                                                    TileEventQueues {
+                                                        pending_drops: Arc::clone(&pending_drops),
+                                                        pending_drag_move: Arc::clone(
+                                                            &pending_drag_move,
+                                                        ),
+                                                        pending_drag_end: Arc::clone(
+                                                            &pending_drag_end,
+                                                        ),
+                                                        pending_context_menu: Arc::clone(
+                                                            &pending_context_menu,
+                                                        ),
+                                                    },
+                                                    &log,
+                                                );
+                                                tile_surfaces = new_s;
+                                                drop_registrations = new_d;
+                                                cell_dip = new_cell;
+                                                refresh_all_tile_backdrops(
+                                                    &mut wallpaper_service,
+                                                    &tile_surfaces,
+                                                    monitor_service.primary_monitor().dpi_scale,
+                                                );
+                                                if let Some(w) = active_settings.as_ref() {
+                                                    let s_copy = settings.clone();
+                                                    let f_copy = folder_manager.folders().to_vec();
+                                                    w.sync_model(|m| {
+                                                        m.settings = s_copy;
+                                                        m.folders = f_copy;
+                                                    });
+                                                }
+                                                GlassMessageBox::show(
+                                                    owner,
+                                                    &appearance_service,
+                                                    &GlassMessageBoxOptions::new(
+                                                        "Restore complete",
+                                                        "Your backup was restored.",
+                                                    )
+                                                    .with_kind(GlassMessageKind::Success),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                log.log_error(
+                                                    "Import backup failed",
+                                                    Some(&err.to_string()),
+                                                );
+                                                let msg = format!(
+                                                    "The backup could not be restored.\n\n{err}"
+                                                );
+                                                GlassMessageBox::show(
+                                                    owner,
+                                                    &appearance_service,
+                                                    &GlassMessageBoxOptions::new(
+                                                        "Restore failed",
+                                                        &msg,
+                                                    )
+                                                    .with_kind(GlassMessageKind::Error),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    log.log_error("Import backup failed", Some(&err.to_string()));
+                                    let msg = format!("The backup could not be restored.\n\n{err}");
+                                    GlassMessageBox::show(
+                                        owner,
+                                        &appearance_service,
+                                        &GlassMessageBoxOptions::new("Restore failed", &msg)
+                                            .with_kind(GlassMessageKind::Error),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    SettingsEvent::ResetDefaults => {
+                        let owner = active_settings.as_ref().map(SettingsWindow::hwnd);
+                        let ans = GlassMessageBox::show(
+                            owner,
+                            &appearance_service,
+                            &GlassMessageBoxOptions::new(
+                                "Reset to defaults",
+                                "Put all folders and settings back to the defaults?\n\nA safety backup is made first. Your files and applications are not touched.",
+                            )
+                            .with_buttons(GlassMessageButtons::YesNo)
+                            .with_kind(GlassMessageKind::Warning)
+                            .with_labels("Reset", "Cancel")
+                            .with_danger_yes(true),
+                        );
+                        if ans == GlassMessageResult::Yes {
+                            let svc = BackupService::new(Some(&paths.backups_dir()));
+                            let _ = svc.create_auto_backup(&config, "reset");
+                            let defaults = ConfigurationManager::create_default_folders();
+                            let _ = config.save_folders(&defaults);
+                            let fresh = AppSettings::default();
+                            let _ = config.save_settings(&fresh);
+                            folder_manager.reload();
+                            settings = fresh;
+                            grid = PopupGrid::from_settings(&settings);
+                            appearance = GlassAppearance::from_settings(&settings);
+                            appearance_service.apply(&settings);
+                            anim_service.set_settings(settings.animation.clone());
+                            active_popup = None;
+                            drop_registrations.clear();
+                            for s in &mut tile_surfaces {
+                                s.dispose();
+                            }
+                            tile_layout = TileLayout::default();
+                            let _ = layout_store.save(&tile_layout);
+                            displacement = MonitorDisplacementManager::new();
+                            let vis = select_visible_folders(&folder_manager);
+                            let (new_s, new_d, new_cell) = create_desktop_tiles(
+                                host.as_mut(),
+                                &vis,
+                                &settings,
+                                &mut folder_manager,
+                                &mut tile_layout,
+                                &layout_store,
+                                &monitor_service,
+                                &mut displacement,
+                                dispatch_hwnd,
+                                TileEventQueues {
+                                    pending_drops: Arc::clone(&pending_drops),
+                                    pending_drag_move: Arc::clone(&pending_drag_move),
+                                    pending_drag_end: Arc::clone(&pending_drag_end),
+                                    pending_context_menu: Arc::clone(&pending_context_menu),
+                                },
+                                &log,
+                            );
+                            tile_surfaces = new_s;
+                            drop_registrations = new_d;
+                            cell_dip = new_cell;
+                            refresh_all_tile_backdrops(
+                                &mut wallpaper_service,
+                                &tile_surfaces,
+                                monitor_service.primary_monitor().dpi_scale,
+                            );
+                            if let Some(w) = active_settings.as_ref() {
+                                w.apply_appearance(
+                                    appearance_service.glass(),
+                                    appearance_service.is_light(),
+                                    appearance_service.is_glass_allowed(),
+                                );
+                                let s_copy = settings.clone();
+                                let f_copy = folder_manager.folders().to_vec();
+                                w.sync_model(|m| {
+                                    m.settings = s_copy;
+                                    m.folders = f_copy;
+                                });
+                            }
+                            GlassMessageBox::show(
+                                owner,
+                                &appearance_service,
+                                &GlassMessageBoxOptions::new(
+                                    "Reset complete",
+                                    "Folders and settings are back to the defaults.",
+                                )
+                                .with_kind(GlassMessageKind::Success),
+                            );
+                        }
+                    }
+                    SettingsEvent::CheckUpdates => {
+                        let owner = active_settings.as_ref().map(SettingsWindow::hwnd);
+                        GlassMessageBox::show(
+                            owner,
+                            &appearance_service,
+                            &GlassMessageBoxOptions::new(
+                                "Check for updates",
+                                "Online update checking will be wired in R9.2.",
+                            )
+                            .with_kind(GlassMessageKind::Info),
+                        );
+                    }
+                    SettingsEvent::OpenUrl(url) => {
+                        let req = LaunchRequest {
+                            file_name: url.to_owned(),
+                            arguments: None,
+                            working_directory: None,
+                        };
+                        let _ = ShellLauncher.launch(&req);
+                    }
+                    SettingsEvent::Closed => {
+                        if let Some(w) = active_settings.take()
+                            && let Some(unsaved) = w.flush_pending_save()
+                        {
+                            settings = unsaved;
+                            let _ = config.save_settings(&settings);
+                        }
+                        wallpaper_service.release_cache();
+                        icon_cache.trim_memory_cache();
+                    }
+                }
+            }
+        }
         WM_APP_SHELL_LOST => {
             if let Some(old) = active_popup.take() {
                 set_tile_open(&tile_surfaces, old.tile_index, false);
@@ -1768,6 +2259,14 @@ fn run_ui(
             recovery.verify_or_recover(|| verify_all_surfaces(host.as_ref(), &tile_surfaces));
         }
         WM_APP_SETTING_CHANGED => {
+            appearance_service.apply(&settings);
+            if let Some(w) = active_settings.as_ref() {
+                w.apply_appearance(
+                    appearance_service.glass(),
+                    appearance_service.is_light(),
+                    appearance_service.is_glass_allowed(),
+                );
+            }
             monitor_service.notify_display_changed();
             schedule_backdrop_refresh(dispatch_hwnd);
         }
@@ -2080,6 +2579,163 @@ fn create_desktop_tiles(
         }
     }
     (surfaces, drop_regs, (cell_width_dip, cell_height_dip))
+}
+
+/// Creates and hosts one newly added desktop folder tile on a free desktop
+/// grid cell, appending it to `surfaces` and `drop_regs`.
+#[allow(clippy::too_many_arguments)]
+fn add_single_desktop_tile(
+    host: &mut dyn DesktopHost,
+    folder: &FolderDef,
+    settings: &AppSettings,
+    folder_manager: &mut FolderManager,
+    tile_layout: &mut TileLayout,
+    layout_store: &TileLayoutStore,
+    monitor_service: &MonitorService,
+    displacement: &mut MonitorDisplacementManager,
+    wallpaper_service: &mut WallpaperService,
+    surfaces: &mut Vec<DesktopSurface>,
+    drop_regs: &mut Vec<Option<FileDropRegistration>>,
+    cell_dip: &mut (f64, f64),
+    dispatch_hwnd: HWND,
+    queues: TileEventQueues,
+    log: &DiagnosticService,
+) {
+    if host.desktop().is_none() && !host.refresh_desktop() {
+        return;
+    }
+    let primary = monitor_service.primary_monitor();
+    let monitors = monitor_service.monitors();
+    let work_area = if primary.work_area.width > 0 && primary.work_area.height > 0 {
+        primary.work_area
+    } else {
+        let rc = primary_work_area();
+        RectInt::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    };
+    let scale = if primary.dpi_scale > 0.0 {
+        primary.dpi_scale
+    } else {
+        1.0
+    };
+    let (cw, ch, desktop_grid, icon_cells) = read_desktop_grid(work_area, scale, log);
+    *cell_dip = (cw, ch);
+    let metrics = FolderTileMetrics::for_folder_size(folder.size, cw, ch);
+    let obstacles = collect_obstacles(&icon_cells, surfaces, scale, None);
+    let (x, y) = find_free_spot(&folder.name, metrics, scale, &desktop_grid, &obstacles, log);
+    save_position(tile_layout, layout_store, folder_manager, &folder.id, x, y);
+
+    let surface_index = surfaces.len();
+    let click_hwnd = dispatch_hwnd;
+    let move_hwnd = dispatch_hwnd;
+    let end_hwnd = dispatch_hwnd;
+    let menu_hwnd = dispatch_hwnd;
+    let move_q = Arc::clone(&queues.pending_drag_move);
+    let end_q = Arc::clone(&queues.pending_drag_end);
+    let menu_q = Arc::clone(&queues.pending_context_menu);
+
+    let tile = FolderTile::new(folder, metrics)
+        .with_show_item_count(settings.show_item_count)
+        .with_animations(settings.animation.clone())
+        .with_on_click(move || {
+            let _ = post_message(
+                click_hwnd,
+                WM_APP_TILE_CLICKED,
+                WPARAM(surface_index),
+                LPARAM(0),
+            );
+        })
+        .with_on_drag(
+            move |nx, ny| {
+                if let Ok(mut g) = move_q.lock() {
+                    *g = Some((surface_index, nx, ny));
+                }
+                let _ = post_message(
+                    move_hwnd,
+                    WM_APP_TILE_DRAG_MOVE,
+                    WPARAM(surface_index),
+                    LPARAM(0),
+                );
+            },
+            move |nx, ny| {
+                if let Ok(mut g) = end_q.lock() {
+                    *g = Some((surface_index, nx, ny));
+                }
+                let _ = post_message(
+                    end_hwnd,
+                    WM_APP_TILE_DRAG_END,
+                    WPARAM(surface_index),
+                    LPARAM(0),
+                );
+            },
+        )
+        .with_on_context_menu(move |sx, sy| {
+            if let Ok(mut g) = menu_q.lock() {
+                *g = Some((surface_index, sx, sy));
+            }
+            let _ = post_message(
+                menu_hwnd,
+                WM_APP_TILE_CONTEXT_MENU,
+                WPARAM(surface_index),
+                LPARAM(0),
+            );
+        });
+    let size_dips = tile.window_size_dips();
+    let (tile_w, tile_h) = window_px(metrics, scale);
+    let placement = register_folder_placement(
+        displacement,
+        &folder.id,
+        x,
+        y,
+        (tile_w, tile_h),
+        monitors,
+        &primary,
+    );
+    let px = placement.absolute_x;
+    let py = placement.absolute_y;
+    if let Ok(surface) = host.create_surface(&folder.id, Box::new(tile), px, py, size_dips) {
+        let mut drop_reg = None;
+        if let Some(hwnd) = surface.hwnd() {
+            let drop_hwnd_raw = dispatch_hwnd.0 as usize;
+            let drop_queue = Arc::clone(&queues.pending_drops);
+            if let Ok(reg) = register_file_drop(hwnd, move |event| {
+                let target_hwnd = HWND(drop_hwnd_raw as *mut core::ffi::c_void);
+                match event {
+                    FileDropEvent::DragEnter => {
+                        let _ = post_message(
+                            target_hwnd,
+                            WM_APP_TILE_DROP_ENTER,
+                            WPARAM(surface_index),
+                            LPARAM(0),
+                        );
+                    }
+                    FileDropEvent::DragLeave => {
+                        let _ = post_message(
+                            target_hwnd,
+                            WM_APP_TILE_DROP_LEAVE,
+                            WPARAM(surface_index),
+                            LPARAM(0),
+                        );
+                    }
+                    FileDropEvent::DropFiles(paths) => {
+                        if let Ok(mut guard) = drop_queue.lock() {
+                            guard.push((surface_index, paths));
+                        }
+                        let _ = post_message(
+                            target_hwnd,
+                            WM_APP_TILE_FILES_DROPPED,
+                            WPARAM(surface_index),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }) {
+                drop_reg = Some(reg);
+            }
+        }
+        refresh_tile_backdrop(wallpaper_service, &surface, scale);
+        drop_regs.push(drop_reg);
+        surfaces.push(surface);
+    }
 }
 
 fn set_tile_open(surfaces: &[DesktopSurface], index: usize, open: bool) {

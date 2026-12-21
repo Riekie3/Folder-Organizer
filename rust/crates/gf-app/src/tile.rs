@@ -500,6 +500,11 @@ impl FolderTile {
         self.update_plate(None);
     }
 
+    /// Updates animation settings live when changed in Settings.
+    pub fn set_animations(&mut self, settings: AnimationSettings) {
+        self.animations.set_settings(settings);
+    }
+
     /// Returns the tile's layout metrics in DIPs.
     pub fn metrics(&self) -> FolderTileMetrics {
         self.metrics

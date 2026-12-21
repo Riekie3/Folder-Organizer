@@ -33,6 +33,15 @@ pub fn local_timestamp() -> String {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalTimeClock;
 
+impl LocalTimeClock {
+    /// Returns today's local date formatted as `yyyyMMdd` for backup filenames.
+    pub fn today_compact() -> String {
+        // SAFETY: GetLocalTime has no preconditions and returns SYSTEMTIME by value.
+        let now = unsafe { GetLocalTime() };
+        format!("{:04}{:02}{:02}", now.wYear, now.wMonth, now.wDay)
+    }
+}
+
 impl TimestampClock for LocalTimeClock {
     fn timestamp(&self) -> String {
         local_timestamp()

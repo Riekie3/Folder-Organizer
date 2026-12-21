@@ -97,6 +97,7 @@ pub fn centered_position(
 }
 
 type SettingChangeCallback = Box<dyn FnMut(Option<&str>)>;
+type TimerCallback = Box<dyn FnMut(usize)>;
 
 struct GlassWindowHandler {
     card: GlassCard,
@@ -116,6 +117,7 @@ struct GlassWindowHandler {
     on_close: Option<Box<dyn FnMut()>>,
     on_enter: Option<Box<dyn FnMut()>>,
     on_setting_change: Option<SettingChangeCallback>,
+    on_timer: Option<TimerCallback>,
 }
 
 impl GlassWindowHandler {
@@ -339,6 +341,9 @@ impl WindowHandler for GlassWindowHandler {
         let theme = self.theme();
         let is_light = self.is_light;
         self.host.on_timer(ctx, id, theme, is_light);
+        if let Some(cb) = self.on_timer.as_mut() {
+            cb(id);
+        }
     }
 
     fn setting_change(&mut self, _ctx: &WindowContext, area: Option<&str>) {
@@ -407,6 +412,7 @@ impl GlassWindow {
             on_close: options.on_close,
             on_enter: options.on_enter,
             on_setting_change: None,
+            on_timer: None,
         };
 
         let mut win_opts = WindowOptions::new(options.title, x, y, total_w, total_h);
@@ -458,6 +464,46 @@ impl GlassWindow {
         self.window.with_handler::<GlassWindowHandler, _>(|h| {
             h.on_setting_change = Some(Box::new(cb));
         });
+    }
+
+    /// Registers a callback invoked on `WM_TIMER` ticks for this window.
+    pub fn set_on_timer(&self, cb: impl FnMut(usize) + 'static) {
+        self.window.with_handler::<GlassWindowHandler, _>(|h| {
+            h.on_timer = Some(Box::new(cb));
+        });
+    }
+
+    /// Replaces the root [`Widget`] tree, lays it out to the card size, and
+    /// schedules a repaint.
+    pub fn replace_root(&self, root: Box<dyn Widget>) {
+        self.window.with_handler::<GlassWindowHandler, _>(|h| {
+            let mut host = WidgetHost::new(root);
+            host.layout(Rect::from_xywh(
+                0.0,
+                0.0,
+                h.card_width_dips,
+                h.card_height_dips,
+            ));
+            h.host = host;
+        });
+        self.window.invalidate();
+    }
+
+    /// Brings the window to the foreground (used when re-opening Settings).
+    pub fn bring_to_front(&self) {
+        self.window.show();
+        // SAFETY: raises our own live top-level window to the foreground.
+        let _ = unsafe { SetForegroundWindow(self.window.hwnd()) };
+    }
+
+    /// Arms a Win32 timer on this window.
+    pub fn set_timer(&self, id: usize, ms: u32) {
+        gf_win::message_window::set_timer(self.window.hwnd(), id, ms);
+    }
+
+    /// Cancels a Win32 timer on this window.
+    pub fn kill_timer(&self, id: usize) {
+        gf_win::message_window::kill_timer(self.window.hwnd(), id);
     }
 
     /// Gives mutable access to the hosted [`WidgetHost`] (e.g. to update live

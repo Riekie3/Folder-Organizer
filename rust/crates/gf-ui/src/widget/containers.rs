@@ -979,6 +979,10 @@ pub enum BorderStyle {
     SegmentedBar,
     /// Sidebar panel fill (`ChromeSidebar`).
     Sidebar,
+    /// List row surface (`ChromeRow`, no border).
+    Row,
+    /// List row card (`ChromeRow` + `ChromeCardBorder`, e.g. About publisher card).
+    RowCard,
 }
 
 impl BorderStyle {
@@ -988,6 +992,8 @@ impl BorderStyle {
             Self::SettingsCard => (Some(theme.chrome_card), Some(theme.chrome_card_border)),
             Self::SegmentedBar => (Some(theme.chrome_input), Some(theme.chrome_control_border)),
             Self::Sidebar => (Some(theme.chrome_sidebar), None),
+            Self::Row => (Some(theme.chrome_row), None),
+            Self::RowCard => (Some(theme.chrome_row), Some(theme.chrome_card_border)),
         }
     }
 }
