@@ -23,8 +23,8 @@ Measured on a release build (`cargo build --release -p gf-app`, fat LTO, `codege
 | `GlassFolders.exe` size | 0.25 MB + ~70 MB .NET 10 runtime | < 12 MB, standalone | 0.60 MB | **2.27 MB** (`2,375,680` bytes, standalone) | **Pass** |
 | Installer size (`GlassFolders-RustPreview-Setup-v0.1.0.exe`) | 2.8 MB | < 8 MB | — | **3.02 MB** (`3,168,421` bytes, Inno Setup 6.7.3) | **Pass** |
 | Clean shutdown via exit event (`Local\GlassFolders.RustDev.Exit`) | — | Clean exit 0 | — | **22 ms**, exit code **0** | **Pass** |
-| Automated tests (`cargo test --workspace`) | 335 xUnit | ~300+ | 450 passing | **548 passing** (0 failures, 0 warnings under `clippy -D warnings`) | **Pass** |
-| `final-identity` feature check (`cargo test -p gf-core --features final-identity`) | — | Clean compile & pass | — | **382 passing** (0 failures) | **Pass** |
+| Automated tests (`cargo test --workspace`) | 335 xUnit | ~300+ | 450 passing | **549 passing** (0 failures, 0 warnings under `clippy -D warnings`) | **Pass** |
+| `final-identity` feature check (`cargo test -p gf-core --features final-identity`) | — | Clean compile & pass | — | **383 passing** (0 failures) | **Pass** |
 
 ---
 
@@ -88,7 +88,7 @@ Sampled at normalized coordinates across each paired PNG (`top-left-gloss` `(12%
 ## 4. Parity Checklist Status
 
 See the full checklist in [rust/PROGRESS.md](../../rust/PROGRESS.md#parity-checklist-section-13-of-the-plan):
-- **Automated `(A)` & Quality items**: All **11** automated/objective items are ticked `[x]` and backed by 548 passing workspace tests (plus 382 `final-identity` tests) and release measurements. The memory item is ticked because its gaps are explained, not because every target is met.
+- **Automated `(A)` & Quality items**: All **11** automated/objective items are ticked `[x]` and backed by 549 passing workspace tests (plus 383 `final-identity` tests) and release measurements. The memory item is ticked because its gaps are explained, not because every target is met.
 - **Visual / Interactive / Hardware / Live-OS items**: Marked `needs-owner-check` (never falsely claimed without human eyes on screen).
 
 ---
@@ -105,6 +105,7 @@ All deviations are documented in detail in [rust/PROGRESS.md](../../rust/PROGRES
 7. **HTTPS client**: WinHTTP instead of the plan's `ureq`.
 8. **Folder editor**: has "Picture…" and "Remove" buttons that C#'s editor does not have.
 9. **Unreadable folders file**: copied to `folders.json.unreadable` before the defaults replace it; C# does not do this.
+10. **Display scale change**: C# moves the folders with it and re-fits them to the icon grid; the Rust version does not do this yet.
 
 ---
 
