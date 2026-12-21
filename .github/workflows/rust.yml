@@ -33,9 +33,25 @@ jobs:
       - name: Build Release Executable
         run: cargo build --release -p gf-app
 
+      - name: Package Preview Installer (Inno Setup)
+        shell: powershell
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) { throw "iscc.exe (Inno Setup) was not found on this runner." }
+          & $iscc.Source installer/GlassFolders-Rust.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+          if (-not (Get-ChildItem target/installer -Filter *.exe)) { throw "No installer was written to target/installer/." }
+
       - name: Upload Executable
         uses: actions/upload-artifact@v7
         with:
           name: GlassFolders-rust-windows-x64
           path: rust/target/release/GlassFolders.exe
+          if-no-files-found: error
+
+      - name: Upload Preview Installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: GlassFolders-rust-preview-installer
+          path: rust/target/installer/*.exe
           if-no-files-found: error
