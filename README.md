@@ -11,17 +11,22 @@ Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 
 ## Screenshots
 
-> These are real captures of the running app, taken with 1.4.0; 2.0.0 looks the same. `tools/ScreenshotCapture` fills the screen with a neutral wallpaper it draws itself (no personal or third-party picture), opens the real windows on it and reads the pixels back from the screen, so the glass is the real glass. The folders and items are Windows' own programs on a throw-away config. Nothing is drawn to imitate the app, and the taskbar is left out of the first image.
+> These are pictures of version 2.0.0 made by the app itself: `GlassFolders.exe --render-samples <folder>` draws each window with the app's own code, over a neutral wallpaper it draws itself (no personal or third-party picture). They are not captures of a live screen. The folders and items are Windows' own programs on a throw-away config. The captures taken from 1.4.0 are in `docs/screenshots/dotnet-1.4.0/`.
 
 | Liquid Glass Folder Popup | Settings Dashboard |
 |:---:|:---:|
 | ![Liquid Glass Folder Popup](docs/screenshots/folder-popup.png) | ![Settings Dashboard](docs/screenshots/settings.png) |
-| *Folder popup with app icons, pagination, and category glyph * | *Glass sidebar navigation with full personalization, layout, and recovery controls* |
+| *Folder popup with app icons, pagination, and category glyph* | *Glass sidebar navigation with full personalization, layout, and recovery controls* |
 
 | Folder Appearance Customization | Granular Animation Controls |
 |:---:|:---:|
 | ![Folder Customization Dialog](docs/screenshots/folder-customization.png) | ![Animation Controls](docs/screenshots/settings-animations.png) |
 | *Real-time vector preview, dual-stop color gradients, and category glyph picker* | *8 independent category toggles, speed slider, and Windows reduced-motion sync* |
+
+| Change Icon Menu | About |
+|:---:|:---:|
+| ![Change Icon Menu](docs/screenshots/change-icon-menu.png) | ![About](docs/screenshots/settings-about.png) |
+| *A picture beside each folder glyph, with the plain folder first* | *Version, update check and publisher* |
 
 ---
 
@@ -64,7 +69,10 @@ Version 2.0.0 replaces the .NET app with a native one. It looks and works the sa
 |---|---:|---:|
 | Private memory, idle | 72 MB | 22 MB |
 | Start until folders appear | 1.4–1.6 s | 0.5–0.7 s |
+| Handles, idle | 805 | 340 |
 | Needs | .NET 10 | nothing |
+
+How this was measured, and the rest of the numbers, are in the [Performance Report](docs/PERFORMANCE.md).
 
 **To update from 1.4.0**, choose **Update now** in the app or run the new setup over the old version. Your folders, settings, positions, icons and backups are kept.
 
@@ -99,7 +107,7 @@ cargo build --release -p gf-app --features final-identity
 - [User Guide](docs/USER-GUIDE.md) — Shortcut management, appearance customization, and settings.
 - [Architecture Documentation](docs/ARCHITECTURE.md) — Window hierarchy, Progman ownership, and DWM composition details.
 - [Backup & Restore Guide](docs/BACKUP-RESTORE.md) — Portable ZIP schema, zip safety, and path relinking.
-- [Performance & Stability Report](docs/PERFORMANCE.md) — Benchmarks, working set metrics, and idle CPU analysis.
+- [Performance Report](docs/PERFORMANCE.md) — 2.0.0 against 1.4.0: start time, memory, handles, popup speed and idle use. The 1.4.0 report is [here](docs/PERFORMANCE-DOTNET-1.4.0.md).
 - [Plan: change an item's icon](docs/PLAN-ITEM-ICONS.md) — How custom item icons were planned and built, the recommended size, and what is left.
 - [Rust rebuild](rust/PROGRESS.md) — What was built, how it was compared with 1.4.0, and what differs. The original plan is in [docs/PLAN-RUST-REBUILD.md](docs/PLAN-RUST-REBUILD.md).
 - [Known Issues & Quirks](docs/KNOWN-ISSUES.md) — Windows 11 25H2 desktop behavior and workarounds.
