@@ -77,7 +77,7 @@ Branch: rust-rebuild · Plan: docs/PLAN-RUST-REBUILD.md
 | R10.4 | done | d552c93 | 536 | Final release build measurements and quality polish (`gf-app::{main, tile}`, `gf-win::native_menu`). Scheduled the 5 s post-startup memory trim after initial wallpaper backdrop rendering, replaced the last 2 non-test `.unwrap()` calls in `tile.rs` with `Color::from_rgba8`/`from_rgb8` (0 non-test `.unwrap()` across the workspace), and added the remaining `// SAFETY:` comment in `gf-win::native_menu`. Measured release `GlassFolders.exe` (`2.18 MB` / `2,282,496` bytes) and `GlassFolders-RustPreview-Setup-v0.1.0.exe` (`3.02 MB` / `3,168,421` bytes) with `--data-dir <temp>` (4 default folders): `24.21 MB` private / `0.22–0.59 MB` trimmed working set (`41.57 MB` pre-trim), `0.0000 s` idle CPU delta over 5 s, `172 ms` to 1st tile / `240 ms` to all 4 tiles, clean exit code 0 in `22 ms` via `Local\GlassFolders.RustDev.Exit`. Checked: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (536 tests), and `cargo test -p gf-core --features final-identity`. |
 | R10.5 | done | bce10f1 | 536 | Completed the §13 parity checklist below honestly: ticked every item verified by passing automated tests or objective release measurements, and marked every visual, interactive, live-hardware, live-OS-setting, or cross-app item `needs-owner-check` with concrete check instructions in `## Needs owner check`. |
 | Gate B | waiting-for-owner | (this commit) | 536 | Gate B report written in `docs/rust/GATE-B.md` (final release measurements vs §1 targets, 5-point colour/dimension comparison across all synthetic renders in `docs/rust/samples/` vs `docs/screenshots/`, parity checklist status, deviations, zero blocked steps, `needs-owner-check` walkthrough, and §15 cutover notes). Stopped at Gate B for owner + Opus review. |
-| Review fixes | done | see `git log` | 549 | Opus review of the finished branch and the fixes for what it found. See "Review fixes (2026-12-21)" below. |
+| Review fixes | done | see `git log` | 562 | Opus review of the finished branch and the fixes for what it found. See "Review fixes (2026-12-21)" below. |
 
 Status values: todo · in-progress · done · needs-owner-check · blocked · waiting-for-owner
 
@@ -131,6 +131,23 @@ The Gate B review found bugs that the 536 tests did not cover. Each one below wa
 - **Folders at the screen's edge moved (live).** A folder in the top row started about 31 px too low, because the saved position was squeezed fully inside the work area. The exact spot is now kept at startup, after a settings or display change, and when a monitor or resolution comes back. The monitor under a folder's centre is its home, not the one under its corner.
 - **Samples.** The menu and delete question in `docs/rust/samples/` had different wording and order from the app. Both now come from `gf-app::tile_menu`.
 
+### Comparison with C# v1.4.0 (2026-12-21)
+
+Every feature was compared with the C# source, one by one. These differences were found and fixed:
+
+- **Display scale changes.** Folders move with the scale and are then fitted to the icon grid, as in C#. A folder near the right edge stays on the screen.
+- **Reset to defaults** stops with "Reset failed" when its safety backup can't be made. Before, it ignored the error and erased the folders anyway.
+- **Errors are visible.** A failed start shows a message, and a crash is written to the log.
+- **Hover tooltips** on desktop folders and in the popup (item path, header buttons, missing mark). They were missing.
+- **Change Icon menu** has a picture of each choice, with the plain folder first.
+- **Popup** opens at C#'s distance from the folder. A click within 350 ms of closing does not reopen it. It closes when the display changes; C# lays it out again.
+- **A folder whose monitor is unplugged** keeps that monitor as its home when it is dragged or resized.
+- **Messages** for item pictures and for files that can't be added match C#.
+- **Settings** updates its recovery, monitor and folder lists while open, and shows the time of the last recovery event.
+- **Animations** follow the real clock at 60 frames per second. They used to run slow, at about 40. The shimmer repaints only when its colour changes. Opening and closing a popup takes about a third less processor time than before (12.7 s against 18.5 s for 12 popups on the hidden desktop).
+
+Known small differences: Tab in the popup reaches the items but not the header buttons, and the popup's shadow lets clicks through.
+
 ## Deviations from the plan
 - **HTTPS client.** The plan names `ureq`; `gf-win::http` uses WinHTTP, so no TLS crate is needed.
 - **Folder editor.** It has "Picture…" and "Remove" buttons that C#'s editor does not have.
@@ -166,7 +183,7 @@ The Gate B review found bugs that the 536 tests did not cover. Each one below wa
 
 - **R3.8 — interactive Control Gallery, visual parity & Chinese IME (`--gallery`).** Automated checks passed: all tests pass, `docs/rust/samples/gallery-dark.png` and `docs/rust/samples/gallery-light.png` render cleanly off-screen over the synthetic wallpaper, and `TextBox` unit tests verify UTF-8/CJK/emoji editing, selection, and clipboard. Owner check: run `rust\target\debug\GlassFolders.exe --gallery`, toggle Dark/Light live, drag the header bar to verify the frosted glass stays anchored to the screen, drag sliders & scrollbar, Tab through controls, hover for tooltips, and test Chinese IME typing + emoji in the `TextBox` (candidate window should track the caret). Expected: matches GlassFolders v1.4.0 visual style in both themes and handles live IME cleanly.
 
-- **R10.5 — full live desktop & interactive feature walkthrough (Gate B).** Automated tests (549 total) verify the logic, geometry, off-screen rendering, IPC, COM shell queries, and Win32 wiring, while the following live desktop/OS interactions require human eyes on screen (per Hard Rules 5, 7, 9, and 10):
+- **R10.5 — full live desktop & interactive feature walkthrough (Gate B).** Automated tests (562 total) verify the logic, geometry, off-screen rendering, IPC, COM shell queries, and Win32 wiring, while the following live desktop/OS interactions require human eyes on screen (per Hard Rules 5, 7, 9, and 10):
   1. **Desktop tiles & drag/drop**: run `rust\target\release\GlassFolders.exe` (uses `RustDev` identity); verify tiles sit beneath normal windows, stay out of Alt+Tab/taskbar, show frosted hover/open plates and crisp labels on light & dark wallpapers, support Small/Medium/Large sizes, Solid/Glass styles, custom pictures, item-count badge, drag-with-lift snapping to free desktop cells (never covering Explorer icons), and Explorer file drop onto a tile.
   2. **Multi-monitor & live display/OS changes**: test Move to Monitor, unplugging/reconnecting a secondary monitor (displacement to primary and return home), display scale/resolution changes, Windows light/dark theme toggle (live follow), Transparency effects off, High Contrast on (solid fallback panel), and Windows "Animation effects" toggle.
   3. **Explorer recovery & tray**: restart `explorer.exe` in Task Manager, lock/unlock (`Win+L`), and sleep/resume; verify tiles reattach with no duplicates, tray icon recreates automatically, "Recover now" works, greyed tray icon/tooltip appears while paused, and Hide All / Pause hide tiles cleanly.
@@ -212,7 +229,7 @@ The Gate B review found bugs that the 536 tests did not cover. Each one below wa
 - [ ] Drag with lift, snap to free grid cell, never over desktop icons. *(`needs-owner-check`; automated snapping/obstacle/lift tests pass in `gf-app::placement` and `gf-app::tile`.)*
 - [ ] Multi-monitor: home monitor, displacement to primary when unplugged, return when plugged back; Move to Monitor. *(`needs-owner-check`; automated tests pass in `gf-core::layout::monitor`, `gf-app::monitors`, `gf-app::placement`.)*
 - [ ] Explorer restart and crash recovery; sleep/resume; lock/unlock; Recover now. *(`needs-owner-check`; automated tests pass in `gf-core::recovery`, `gf-win::shell_watcher`, `gf-app::recovery`.)*
-- [ ] Display scale and resolution changes without restart. *(**Known gap:** C# moves the folders with a scale change and re-fits them to the icon grid (`RescaleTiles`, `OnRescaleSettled`); this is not ported. `needs-owner-check`; synthetic `WM_DPICHANGED` and monitor debounce tests pass.)*
+- [ ] Display scale and resolution changes without restart. *(The folders move with a scale change and are then fitted to the icon grid. Unit tests cover it; `needs-owner-check` for a real scale change.)*
 - [ ] Hide all, pause. *(`needs-owner-check`; automated visibility-rule tests pass in `gf-app::tests::hide_all_and_pause_visibility_rules_combine_safely`.)*
 - [ ] Files dropped on a tile are added. *(`needs-owner-check`; automated `IDropTarget`/`CF_HDROP` and `ShellShortcutResolver` tests pass.)*
 
@@ -240,4 +257,4 @@ The Gate B review found bugs that the 536 tests did not cover. Each one below wa
 **Quality**
 - [x] Memory, startup, size targets met (section 1) or the gap explained. *(Two gaps: the working set is about 42 MB in use, over the 30 MB target; it reads under 1 MB only just after the 5 s trim, which hands memory back to Windows until it is needed again. Private memory is 25.9 MB idle but 43.2 MB after 16 popup opens, just over 40 MB. Met: 172–240 ms startup < 400 ms, 2.27 MB exe < 12 MB, 3.02 MB installer < 8 MB, 0% idle CPU.)*
 - [x] No panics in normal use (`panic = "abort"` in release; any `unwrap()` in non-test code needs a comment saying why it cannot fail). *(Verified in R10.4: `panic = "abort"` set in `rust/Cargo.toml`, 0 non-test `.unwrap()` calls across all 4 crates, 0 `unsafe` outside `gf-win`/`gf-ui`, 100% of non-test `unsafe` blocks carry `// SAFETY:` comments.)*
-- [x] `cargo clippy -D warnings` clean; all tests pass in CI. *(Verified locally: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 549 tests, `cargo test -p gf-core --features final-identity` 383/383 passing; CI workflow `.github/workflows/rust.yml` runs all checks plus preview installer build on every push to `rust-rebuild`.)*
+- [x] `cargo clippy -D warnings` clean; all tests pass in CI. *(Verified locally: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 562 tests, `cargo test -p gf-core --features final-identity` 385/385 passing; CI workflow `.github/workflows/rust.yml` runs all checks plus preview installer build on every push to `rust-rebuild`.)*

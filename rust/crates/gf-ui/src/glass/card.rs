@@ -113,6 +113,14 @@ impl GlassCard {
         self.gloss_opacity_scale
     }
 
+    /// The gloss opacity as the screen can show it, in 255 steps. A shimmer
+    /// only needs a repaint when this changes.
+    pub fn gloss_level(&self) -> u8 {
+        let base = (GlassTint::TOP_GLOSS_OPACITY * 255.0).round_ties_even() as f32;
+        let theme = if self.light { 0.55 } else { 1.0 };
+        (base * theme * self.gloss_opacity_scale).round() as u8
+    }
+
     /// Sets the top specular gloss opacity multiplier (`0.0..=1.0`).
     pub fn set_gloss_opacity_scale(&mut self, scale: f32) {
         self.gloss_opacity_scale = scale.clamp(0.0, 1.0);
@@ -273,10 +281,7 @@ impl GlassCard {
             }
 
             // Top specular gloss (GlassTint.TopGlossOpacity = 0.22 fading to 0 at 25% height).
-            let gloss_alpha_base =
-                (GlassTint::TOP_GLOSS_OPACITY * 255.0).round_ties_even() as f32 / 255.0;
-            let gloss_alpha =
-                gloss_alpha_base * if light { 0.55 } else { 1.0 } * self.gloss_opacity_scale;
+            let gloss_alpha = f32::from(self.gloss_level()) / 255.0;
             let gloss_stops = [
                 GradientStop::new(0.0, Color::WHITE.with_alpha(gloss_alpha)),
                 GradientStop::new(0.25, Color::WHITE.with_alpha(0.0)),

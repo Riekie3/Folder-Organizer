@@ -12,7 +12,7 @@ use gf_core::layout::{
 };
 use gf_core::log::DiagnosticService;
 use gf_core::model::{AnimationCategory, FolderDef, FolderSize};
-use gf_ui::anim::AnimationService;
+use gf_ui::anim::{AnimationService, FRAME_TIMER_MS};
 use gf_win::message_window::{kill_timer, set_timer};
 use windows::Win32::Foundation::HWND;
 
@@ -35,9 +35,6 @@ pub const RESCALE_SETTLE_MS: u32 = 1800;
 
 /// How long a dropped folder takes to glide into its snapped cell (`200 ms`).
 const TILE_SETTLE_BASE_MS: f64 = 200.0;
-
-/// Frame cadence for moving the native tile window during settle (`16 ms`).
-const TILE_SETTLE_TICK_MS: u32 = 16;
 
 /// Physical window pixel dimensions for `metrics` at `scale`.
 pub fn window_px(metrics: FolderTileMetrics, scale: f64) -> (i32, i32) {
@@ -309,7 +306,7 @@ impl TileSettle {
             .duration_ms(TILE_SETTLE_BASE_MS, AnimationCategory::DragGhost)
             .max(1.0);
         if let Some(hwnd) = timer_hwnd {
-            set_timer(hwnd, TILE_SETTLE_TIMER_ID, TILE_SETTLE_TICK_MS);
+            set_timer(hwnd, TILE_SETTLE_TIMER_ID, FRAME_TIMER_MS);
         }
         Some(Self {
             tile_index,

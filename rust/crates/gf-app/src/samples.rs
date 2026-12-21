@@ -23,7 +23,7 @@ use gf_ui::geometry::{PathData, folder_glyphs};
 use gf_ui::glass::card::{GlassCard, SHADOW_MARGIN};
 use gf_ui::glass::snapshot::BackdropSnapshot;
 use gf_ui::graphics::{Brush, Color, GradientStop, OffscreenSurface, Rect, Transform2D};
-use gf_ui::menu::GlassMenuPanel;
+use gf_ui::menu::{GlassMenuItem, GlassMenuPanel};
 use gf_ui::theme::ThemeColors;
 use gf_ui::widget::WidgetHost;
 use gf_ui::window::WindowHandler;
@@ -64,6 +64,8 @@ const SAMPLE_FILENAMES: &[&str] = &[
     "message-box-light.png",
     "context-menu-dark.png",
     "context-menu-light.png",
+    "change-icon-menu-dark.png",
+    "change-icon-menu-light.png",
     "gallery-dark.png",
     "gallery-light.png",
 ];
@@ -151,11 +153,13 @@ pub fn render_all_samples(output_dir: &Path) -> Result<(), String> {
     }
 
     // 6. Glass context menu in Dark and Light themes.
-    for (is_light, filename) in [
-        (false, "context-menu-dark.png"),
-        (true, "context-menu-light.png"),
+    for (is_light, filename, submenu) in [
+        (false, "context-menu-dark.png", None),
+        (true, "context-menu-light.png", None),
+        (false, "change-icon-menu-dark.png", Some("Change Icon")),
+        (true, "change-icon-menu-light.png", Some("Change Icon")),
     ] {
-        render_context_menu_sample(output_dir, filename, &wallpaper, is_light)?;
+        render_context_menu_sample(output_dir, filename, &wallpaper, is_light, submenu)?;
     }
 
     // 7. Control gallery in Dark and Light themes.
@@ -585,6 +589,7 @@ fn render_context_menu_sample(
     filename: &str,
     wallpaper: &[u8],
     is_light: bool,
+    submenu: Option<&str>,
 ) -> Result<(), String> {
     let folder = FolderDef {
         glyph: "Briefcase".to_owned(),
@@ -595,10 +600,19 @@ fn render_context_menu_sample(
         name: "Display 1 (Primary)".to_owned(),
         ..MonitorDescriptor::default()
     };
-    let items = build_tile_menu(&folder, &[monitor], Some("SAMPLE"));
+    let mut items = build_tile_menu(&folder, &[monitor], Some("SAMPLE"));
+    if let Some(name) = submenu {
+        items = items
+            .into_iter()
+            .find_map(|item| match item {
+                GlassMenuItem::Submenu { label, items, .. } if label == name => Some(items),
+                _ => None,
+            })
+            .ok_or_else(|| format!("No submenu '{name}' for {filename}"))?;
+    }
 
     let theme = *ThemeColors::for_light(is_light);
-    // Highlight "Appearance..." (index 5) to demonstrate hover pill styling.
+    // Highlight index 5 ("Appearance...") to demonstrate hover pill styling.
     let menu_surface = GlassMenuPanel::render_offscreen(items, theme, Some(5), SCENE_DPI)
         .ok_or_else(|| format!("GlassMenuPanel offscreen failed for {filename}"))?;
 

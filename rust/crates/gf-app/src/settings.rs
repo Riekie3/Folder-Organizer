@@ -17,7 +17,7 @@ use gf_core::model::{
     LogLevelSetting, PopupIconSize,
 };
 use gf_core::recovery::RecoveryState;
-use gf_ui::anim::{AnimationService, Ease};
+use gf_ui::anim::{AnimationService, Ease, FRAME_TIMER_MS};
 use gf_ui::appearance::AppearanceService;
 use gf_ui::controls::{
     Button, Hyperlink, Label, LabelKind, NavItem, SegmentedControl, Slider, ToggleSwitch,
@@ -1758,7 +1758,7 @@ impl SettingsWindow {
             if dur > 0 {
                 self.slide_offset.set(NAV_SLIDE_START_DIPS);
                 st.nav_anim_start = Some((Instant::now(), dur));
-                self.window.set_timer(NAV_ANIM_TIMER_ID, 16);
+                self.window.set_timer(NAV_ANIM_TIMER_ID, FRAME_TIMER_MS);
             } else {
                 self.slide_offset.set(0.0);
                 st.nav_anim_start = None;

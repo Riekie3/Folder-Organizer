@@ -2,20 +2,28 @@
 //! animation tracks.
 //!
 //! Ports `Services/AnimationService.cs` and `Themes/AnimationHelper.cs`.
-//! Driven by a 16 ms Win32 `SetTimer` only while at least one track is active,
+//! Driven by a Win32 `SetTimer` only while at least one track is active,
 //! so idle windows wake zero times per second.
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use std::time::Instant;
 
 use gf_core::model::{AnimationCategory, AnimationSettings};
 
 use crate::window::WindowContext;
 
-/// Win32 timer ID used by [`Animator`] (16 ms ≈ 60 Hz while tracks are running).
+/// Win32 timer ID used by [`Animator`] while tracks are running.
 pub const ANIM_TIMER_ID: usize = 0x4746_0102;
-/// Timer period in milliseconds while at least one animation track is active.
+/// The least one frame moves an animation on, in milliseconds (60 Hz).
 pub const ANIM_TICK_MS: u32 = 16;
+/// Period of the timers that drive animations. Windows rounds a period up to
+/// its 15.6 ms clock tick, so 16 ms would skip every other tick and run at an
+/// uneven 40 Hz. Anything shorter gives one frame per tick.
+pub const FRAME_TIMER_MS: u32 = 10;
+/// The most one frame may move an animation on, so a slow frame does not make
+/// it jump to its end.
+const MAX_FRAME_MS: f64 = 50.0;
 
 /// Roughly a desktop folder's width against the popup card's (`AnimationHelper.PopupStartScale`).
 pub const POPUP_START_SCALE: f64 = 0.14;
@@ -245,6 +253,7 @@ pub struct Animator {
     tracks: BTreeMap<u64, Track>,
     values: BTreeMap<u64, f64>,
     timer_running: bool,
+    last_frame: Option<Instant>,
 }
 
 impl Animator {
@@ -459,6 +468,23 @@ impl Animator {
         );
     }
 
+    /// Whether `key` is the only track still running.
+    pub fn runs_only(&self, key: u64) -> bool {
+        self.tracks.len() == 1 && self.tracks.contains_key(&key)
+    }
+
+    /// [`Animator::tick`] by the time that really passed since the last frame.
+    /// Windows often delivers the 16 ms timer late, so counting timer messages
+    /// would play every animation in slow motion.
+    pub fn tick_frame(&mut self, window: Option<&WindowContext>) -> bool {
+        let now = Instant::now();
+        let elapsed = self
+            .last_frame
+            .replace(now)
+            .map_or(0.0, |last| now.duration_since(last).as_secs_f64() * 1000.0);
+        self.tick(elapsed.clamp(f64::from(ANIM_TICK_MS), MAX_FRAME_MS), window)
+    }
+
     /// Advances all active tracks by `dt_ms`, runs any completion callbacks,
     /// stops the timer when idle, and returns `true` if anything updated.
     pub fn tick(&mut self, dt_ms: f64, window: Option<&WindowContext>) -> bool {
@@ -493,8 +519,9 @@ impl Animator {
         let should_run = !self.tracks.is_empty();
         if should_run && !self.timer_running {
             self.timer_running = true;
+            self.last_frame = Some(Instant::now());
             if let Some(win) = window {
-                win.set_timer(ANIM_TIMER_ID, ANIM_TICK_MS);
+                win.set_timer(ANIM_TIMER_ID, FRAME_TIMER_MS);
             }
         } else if !should_run && self.timer_running {
             self.timer_running = false;
@@ -645,6 +672,22 @@ mod tests {
         assert_eq!(anim.value(1, 0.0), 1.0);
         assert_eq!(anim.value(2, 0.0), 1.0);
         assert_eq!(completed.get(), 2);
+    }
+
+    #[test]
+    fn a_late_frame_moves_an_animation_on_by_the_time_that_passed() {
+        let mut anim = Animator::new();
+        anim.start(1, Track::new(0.0, 1000.0, 1000.0, Ease::Linear), None);
+        assert!(anim.runs_only(1));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        anim.tick_frame(None);
+        let late = anim.value(1, 0.0);
+        assert!((30.0..=50.0).contains(&late), "{late}");
+        anim.tick_frame(None);
+        let on_time = anim.value(1, 0.0) - late;
+        assert!((16.0..=50.0).contains(&on_time), "{on_time}");
+        anim.start(2, Track::new(0.0, 1.0, 100.0, Ease::Linear), None);
+        assert!(!anim.runs_only(1));
     }
 
     #[test]

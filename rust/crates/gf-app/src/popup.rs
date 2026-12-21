@@ -24,7 +24,7 @@ use gf_core::popup::{
     PopupDragPaging, PopupGrid, PopupMetrics, PopupMove, PopupNavigation, PopupPaging,
     PopupPlacement, Turn,
 };
-use gf_ui::anim::{ANIM_TICK_MS, ANIM_TIMER_ID, AnimationService, Animator, Ease, Track};
+use gf_ui::anim::{ANIM_TIMER_ID, AnimationService, Animator, Ease, Track};
 use gf_ui::geometry::{PathData, folder_glyphs, icons};
 use gf_ui::glass::card::{GlassCard, SHADOW_MARGIN};
 use gf_ui::glass::snapshot::BackdropSnapshot;
@@ -2562,7 +2562,8 @@ impl WindowHandler for FolderPopup {
         if self.tip.timer(ctx, id, &self.theme) {
             return;
         }
-        if id == ANIM_TIMER_ID && self.animator.tick(f64::from(ANIM_TICK_MS), Some(ctx)) {
+        let shimmer_only = self.animator.runs_only(SHIMMER_TRACK_KEY);
+        if id == ANIM_TIMER_ID && self.animator.tick_frame(Some(ctx)) {
             self.more_opacity = self.animator.value(
                 MORE_BTN_TRACK_KEY,
                 if self.header_hovered { 1.0 } else { 0.0 },
@@ -2579,8 +2580,12 @@ impl WindowHandler for FolderPopup {
             ) as f32;
             self.card_scale = self.animator.value(CARD_SCALE_TRACK_KEY, 1.0) as f32;
             self.card_opacity = self.animator.value(CARD_OPACITY_TRACK_KEY, 1.0) as f32;
+            let gloss_level = self.card.gloss_level();
             self.card
                 .set_gloss_opacity_scale(self.animator.value(SHIMMER_TRACK_KEY, 1.0) as f32);
+            if shimmer_only && self.card.gloss_level() == gloss_level {
+                return;
+            }
             let active_slots: Vec<usize> = self.item_press_scales.keys().copied().collect();
             for slot in active_slots {
                 let val =

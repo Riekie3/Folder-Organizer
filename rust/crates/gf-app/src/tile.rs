@@ -11,7 +11,7 @@ use std::path::Path;
 use gf_core::glass::LabelContrast;
 use gf_core::layout::FolderTileMetrics;
 use gf_core::model::{AnimationCategory, AnimationSettings, FolderDef, FolderPalette, FolderStyle};
-use gf_ui::anim::{ANIM_TICK_MS, ANIM_TIMER_ID, AnimationService, Animator};
+use gf_ui::anim::{ANIM_TIMER_ID, AnimationService, Animator};
 use gf_ui::geometry::{PathData, folder_glyphs};
 use gf_ui::graphics::{Brush, Canvas, Color, GradientStop, Rect, Transform2D};
 use gf_ui::text::{OutlinedTextStyle, TextAlign, TextStyle, measure_text};
@@ -951,7 +951,7 @@ impl WindowHandler for FolderTile {
         if self.tip.timer(ctx, id, &self.theme) {
             return;
         }
-        if id == ANIM_TIMER_ID && self.animator.tick(f64::from(ANIM_TICK_MS), Some(ctx)) {
+        if id == ANIM_TIMER_ID && self.animator.tick_frame(Some(ctx)) {
             self.plate_opacity = self
                 .animator
                 .value(PLATE_TRACK_KEY, f64::from(self.target_plate_opacity()))
