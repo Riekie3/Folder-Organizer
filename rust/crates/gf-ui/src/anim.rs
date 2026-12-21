@@ -23,7 +23,7 @@ pub const ANIM_TICK_MS: u32 = 16;
 pub const FRAME_TIMER_MS: u32 = 10;
 /// The most one frame may move an animation on, so a slow frame does not make
 /// it jump to its end.
-const MAX_FRAME_MS: f64 = 50.0;
+const MAX_FRAME_MS: f64 = 33.0;
 
 /// Roughly a desktop folder's width against the popup card's (`AnimationHelper.PopupStartScale`).
 pub const POPUP_START_SCALE: f64 = 0.14;
@@ -519,7 +519,9 @@ impl Animator {
         let should_run = !self.tracks.is_empty();
         if should_run && !self.timer_running {
             self.timer_running = true;
-            self.last_frame = Some(Instant::now());
+            // The first frame moves on by one tick however long the window took to
+            // get ready, so a popup does not appear already part-way through.
+            self.last_frame = None;
             if let Some(win) = window {
                 win.set_timer(ANIM_TIMER_ID, FRAME_TIMER_MS);
             }
@@ -681,11 +683,22 @@ mod tests {
         assert!(anim.runs_only(1));
         std::thread::sleep(std::time::Duration::from_millis(30));
         anim.tick_frame(None);
-        let late = anim.value(1, 0.0);
-        assert!((29.9..=50.1).contains(&late), "{late}");
+        let first = anim.value(1, 0.0);
+        assert!(
+            (15.9..=16.1).contains(&first),
+            "first frame is one tick: {first}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
         anim.tick_frame(None);
-        let on_time = anim.value(1, 0.0) - late;
-        assert!((15.9..=50.1).contains(&on_time), "{on_time}");
+        let late = anim.value(1, 0.0) - first;
+        assert!((24.9..=33.1).contains(&late), "{late}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        anim.tick_frame(None);
+        let stalled = anim.value(1, 0.0) - first - late;
+        assert!(
+            (32.9..=33.1).contains(&stalled),
+            "a stall moves it on by at most 33 ms: {stalled}"
+        );
         anim.start(2, Track::new(0.0, 1.0, 100.0, Ease::Linear), None);
         assert!(!anim.runs_only(1));
     }
