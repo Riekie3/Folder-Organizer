@@ -3,7 +3,7 @@
 Phone-style app folders on your real Windows 11 desktop, with a Liquid Glass popup.  
 Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 
-> **Status: `v2.0.0`.** Rebuilt in Rust. Built for Windows 11 (tested on 25H2). 563 automated tests pass, Explorer recovery is event-driven, and there is nothing else to install. See [docs/VISUAL-PARITY-PLAN.md](docs/VISUAL-PARITY-PLAN.md) for how the look was matched to the design target and [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) for what hasn't been tested.
+> **Status: `v2.0.1`.** Rebuilt in Rust. Built for Windows 11 (tested on 25H2). 563 automated tests pass, Explorer recovery is event-driven, and there is nothing else to install. See [docs/VISUAL-PARITY-PLAN.md](docs/VISUAL-PARITY-PLAN.md) for how the look was matched to the design target and [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) for what hasn't been tested.
 
 ![GlassFolders Desktop Experience](docs/screenshots/hero-desktop.png)
 
@@ -11,7 +11,7 @@ Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 
 ## Screenshots
 
-> These are pictures of version 2.0.0 made by the app itself: `GlassFolders.exe --render-samples <folder>` draws each window with the app's own code, over a neutral wallpaper it draws itself (no personal or third-party picture). They are not captures of a live screen. The folders and items are Windows' own programs on a throw-away config. The captures taken from 1.4.0 are in `docs/screenshots/dotnet-1.4.0/`.
+> These are pictures of version 2.0.1 made by the app itself: `GlassFolders.exe --render-samples <folder>` draws each window with the app's own code, over a neutral wallpaper it draws itself (no personal or third-party picture). They are not captures of a live screen. The folders and items are Windows' own programs on a throw-away config. The captures taken from 1.4.0 are in `docs/screenshots/dotnet-1.4.0/`.
 
 | Liquid Glass Folder Popup | Settings Dashboard |
 |:---:|:---:|

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-22
+
+**Updating from 2.0.0 or 1.4.0:** choose **Update now** in the app, or run the new setup over the old version. Your folders, settings and icons are kept.
+
 ### Fixed
 - **A popup flashed when it opened.** For one frame the window showed the finished popup, then it shrank to nothing and grew again, which looked like a jump or flicker, most on the first open. The popup now draws its starting picture (small and see-through) before the window appears, and loads its saved icons before it appears too.
 
