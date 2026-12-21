@@ -19,6 +19,7 @@ mod desktop;
 mod gallery;
 mod icon_cache;
 mod monitors;
+mod placement;
 mod popup;
 mod recovery;
 mod samples;
@@ -34,12 +35,16 @@ use args::CommandLine;
 use desktop::{DesktopHost, DesktopSurface, ProgmanOwnedHost};
 use gf_core::config::{AppPaths, ConfigurationManager};
 use gf_core::folders::FolderManager;
-use gf_core::layout::{DesktopGrid, FolderTileMetrics, MonitorDisplacementManager, RectInt};
+use gf_core::layout::{
+    DesktopGrid, FolderTileMetrics, MonitorDisplacementManager, RectInt, TileLayout,
+    TileLayoutStore,
+};
 use gf_core::log::DiagnosticService;
 use gf_core::model::{
     AppSettings, AppTheme, FolderDef, FolderItem, FolderItemType, FolderSize, GlassAppearance,
 };
 use gf_core::popup::PopupGrid;
+use gf_ui::anim::AnimationService;
 use gf_ui::appearance::AppearanceService;
 use gf_ui::glass::window::{GlassWindow, GlassWindowOptions};
 use gf_ui::window::LayeredWindow;
@@ -50,12 +55,17 @@ use gf_win::drop_target::{FileDropEvent, FileDropRegistration, register_file_dro
 use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, kill_timer, post_message, run_message_loop_with, set_timer,
 };
+use gf_win::native_menu::{NativeMenuItem, show_popup_menu};
 use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
 use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
 use icon_cache::{IconCacheService, LoadedItemIcon};
 use monitors::{
     MONITOR_DEBOUNCE_TIMER_ID, MonitorService, apply_monitors_changed, register_folder_placement,
+};
+use placement::{
+    TILE_SETTLE_TIMER_ID, TileSettle, collect_obstacles, find_free_spot, has_restored_position,
+    migrate_layout_to_v2, move_folder_to_monitor, save_position, snap_dropped_position, window_px,
 };
 use popup::FolderPopup;
 use recovery::{ExplorerRecoveryDriver, RECOVERY_TIMER_ID, verify_all_surfaces};
@@ -77,8 +87,19 @@ const WM_APP_SETTING_CHANGED: u32 = WM_APP + 0x19;
 const WM_APP_TILE_DROP_ENTER: u32 = WM_APP + 0x1A;
 const WM_APP_TILE_DROP_LEAVE: u32 = WM_APP + 0x1B;
 const WM_APP_TILE_FILES_DROPPED: u32 = WM_APP + 0x1C;
+const WM_APP_TILE_DRAG_MOVE: u32 = WM_APP + 0x1D;
+const WM_APP_TILE_DRAG_END: u32 = WM_APP + 0x1E;
+const WM_APP_TILE_CONTEXT_MENU: u32 = WM_APP + 0x1F;
+
+const MENU_CMD_OPEN: u32 = 1;
+const MENU_CMD_SIZE_SMALL: u32 = 10;
+const MENU_CMD_SIZE_MEDIUM: u32 = 11;
+const MENU_CMD_SIZE_LARGE: u32 = 12;
+const MENU_CMD_EXIT: u32 = 99;
+const MENU_CMD_MOVE_MONITOR_BASE: u32 = 1000;
 
 type PendingDrops = Arc<Mutex<Vec<(usize, Vec<PathBuf>)>>>;
+type PendingTilePoint = Arc<Mutex<Option<(usize, i32, i32)>>>;
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -239,9 +260,18 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
     let folders = select_visible_folders(&folder_manager);
     let grid = PopupGrid::from_settings(&settings);
     let appearance = GlassAppearance::from_settings(&settings);
+    let mut anim_service = AnimationService::new();
+    anim_service.set_settings(settings.animation.clone());
     let mut icon_cache = IconCacheService::new(paths.icon_cache_dir().to_path_buf());
     let pending_icons: Arc<Mutex<Vec<LoadedItemIcon>>> = Arc::new(Mutex::new(Vec::new()));
     let pending_drops: PendingDrops = Arc::new(Mutex::new(Vec::new()));
+    let pending_drag_move: PendingTilePoint = Arc::new(Mutex::new(None));
+    let pending_drag_end: PendingTilePoint = Arc::new(Mutex::new(None));
+    let pending_context_menu: PendingTilePoint = Arc::new(Mutex::new(None));
+
+    let layout_path = paths.base_app_data_dir().join("poc-layout-Owned.json");
+    let layout_store = TileLayoutStore::new(layout_path);
+    let mut tile_layout = layout_store.load();
 
     let dispatch_hwnd = window.hwnd();
     let watch_hwnd = dispatch_hwnd;
@@ -266,16 +296,25 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
     let mut displacement = MonitorDisplacementManager::new();
     let mut wallpaper_service = WallpaperService::new(Arc::clone(&log));
     let mut host = ProgmanOwnedHost::new();
-    let (mut tile_surfaces, drop_registrations) = create_prototype_tiles(
+    let (mut tile_surfaces, drop_registrations, mut cell_dip) = create_desktop_tiles(
         &mut host,
         &folders,
         &settings,
+        &mut folder_manager,
+        &mut tile_layout,
+        &layout_store,
         &monitor_service,
         &mut displacement,
         dispatch_hwnd,
-        Arc::clone(&pending_drops),
+        TileEventQueues {
+            pending_drops: Arc::clone(&pending_drops),
+            pending_drag_move: Arc::clone(&pending_drag_move),
+            pending_drag_end: Arc::clone(&pending_drag_end),
+            pending_context_menu: Arc::clone(&pending_context_menu),
+        },
         &log,
     );
+    let mut active_settle: Option<TileSettle> = None;
     refresh_all_tile_backdrops(
         &mut wallpaper_service,
         &tile_surfaces,
@@ -434,6 +473,259 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
                 }
             }
         }
+        WM_APP_TILE_DRAG_MOVE => {
+            if let Some((index, nx, ny)) = pending_drag_move.lock().ok().and_then(|mut g| g.take())
+            {
+                if let Some(settle) = active_settle.take() {
+                    let finished = settle.finish(&tile_surfaces, &host);
+                    if let Some(s) = tile_surfaces.get(finished) {
+                        refresh_tile_backdrop(
+                            &mut wallpaper_service,
+                            s,
+                            monitor_service.primary_monitor().dpi_scale,
+                        );
+                    }
+                }
+                if let Some(surface) = tile_surfaces.get(index) {
+                    host.move_surface(surface, nx, ny);
+                }
+            }
+        }
+        WM_APP_TILE_DRAG_END => {
+            if let Some((index, mut nx, mut ny)) =
+                pending_drag_end.lock().ok().and_then(|mut g| g.take())
+                && let Some(surface) = tile_surfaces.get(index)
+                && let Some(metrics) = surface
+                    .window()
+                    .and_then(|w| w.with_handler::<FolderTile, _>(|t| t.metrics()))
+            {
+                let folder_id = surface.id().to_owned();
+                let primary = monitor_service.primary_monitor();
+                let scale = primary.dpi_scale.max(0.5);
+                if settings.snap_to_grid {
+                    let box_rect = placement::box_at(nx, ny, metrics, scale);
+                    let cx = box_rect.left + box_rect.width / 2;
+                    let cy = box_rect.top + box_rect.height / 2;
+                    let target_mon = monitor_service
+                        .monitors()
+                        .iter()
+                        .find(|m| {
+                            cx >= m.bounds.left
+                                && cx < m.bounds.right()
+                                && cy >= m.bounds.top
+                                && cy < m.bounds.bottom()
+                        })
+                        .unwrap_or(&primary);
+                    let (cw, ch, desktop_grid, icon_cells) =
+                        read_desktop_grid(target_mon.work_area, scale, &log);
+                    cell_dip = (cw, ch);
+                    let obstacles =
+                        collect_obstacles(&icon_cells, &tile_surfaces, scale, Some(&folder_id));
+                    (nx, ny) =
+                        snap_dropped_position(nx, ny, metrics, scale, &desktop_grid, &obstacles);
+                }
+                let (tile_w, tile_h) = window_px(metrics, scale);
+                displacement.set_position(
+                    &folder_id,
+                    nx,
+                    ny,
+                    monitor_service.monitors(),
+                    tile_w,
+                    tile_h,
+                    true,
+                );
+                save_position(
+                    &mut tile_layout,
+                    &layout_store,
+                    &mut folder_manager,
+                    &folder_id,
+                    nx,
+                    ny,
+                );
+                if let Some(old) = active_settle.take() {
+                    let _ = old.finish(&tile_surfaces, &host);
+                }
+                active_settle = TileSettle::start(
+                    index,
+                    surface,
+                    (nx, ny),
+                    &host,
+                    &anim_service,
+                    Some(dispatch_hwnd),
+                );
+                if active_settle.is_none() {
+                    refresh_tile_backdrop(&mut wallpaper_service, surface, scale);
+                }
+                log.log_debug(&format!("Tile moved: {folder_id} -> ({nx}, {ny})"));
+            }
+        }
+        WM_APP_TILE_CONTEXT_MENU => {
+            if let Some((index, sx, sy)) =
+                pending_context_menu.lock().ok().and_then(|mut g| g.take())
+                && let Some(surface) = tile_surfaces.get(index)
+            {
+                let folder_id = surface.id().to_owned();
+                if let Some(folder) = folder_manager.get_folder(&folder_id).cloned() {
+                    let current_home = displacement
+                        .get_placement(&folder_id)
+                        .map(|p| p.home_monitor_key.clone());
+                    let monitors_list: Vec<_> = monitor_service.monitors().to_vec();
+                    let monitor_items = monitors_list
+                        .iter()
+                        .enumerate()
+                        .map(|(mi, mon)| {
+                            let checked = current_home
+                                .as_deref()
+                                .is_some_and(|k| k.eq_ignore_ascii_case(&mon.key));
+                            NativeMenuItem::checkable(
+                                MENU_CMD_MOVE_MONITOR_BASE + mi as u32,
+                                &mon.name,
+                                checked,
+                            )
+                        })
+                        .collect();
+                    let size_items = vec![
+                        NativeMenuItem::checkable(
+                            MENU_CMD_SIZE_SMALL,
+                            "Small",
+                            folder.size == FolderSize::Small,
+                        ),
+                        NativeMenuItem::checkable(
+                            MENU_CMD_SIZE_MEDIUM,
+                            "Medium",
+                            folder.size == FolderSize::Medium,
+                        ),
+                        NativeMenuItem::checkable(
+                            MENU_CMD_SIZE_LARGE,
+                            "Large",
+                            folder.size == FolderSize::Large,
+                        ),
+                    ];
+                    let menu = vec![
+                        NativeMenuItem::action(MENU_CMD_OPEN, "Open"),
+                        NativeMenuItem::submenu("Size", size_items),
+                        NativeMenuItem::submenu("Move to Monitor", monitor_items),
+                        NativeMenuItem::Separator,
+                        NativeMenuItem::action(MENU_CMD_EXIT, "Exit GlassFolders"),
+                    ];
+
+                    if let Some(cmd) = show_popup_menu(dispatch_hwnd, sx, sy, &menu) {
+                        match cmd {
+                            MENU_CMD_OPEN => {
+                                let _ = post_message(
+                                    dispatch_hwnd,
+                                    WM_APP_TILE_CLICKED,
+                                    WPARAM(index),
+                                    LPARAM(0),
+                                );
+                            }
+                            MENU_CMD_SIZE_SMALL | MENU_CMD_SIZE_MEDIUM | MENU_CMD_SIZE_LARGE => {
+                                let new_size = match cmd {
+                                    MENU_CMD_SIZE_SMALL => FolderSize::Small,
+                                    MENU_CMD_SIZE_LARGE => FolderSize::Large,
+                                    _ => FolderSize::Medium,
+                                };
+                                if folder_manager.set_folder_size(&folder_id, new_size)
+                                    && let Some(updated) = folder_manager.get_folder(&folder_id)
+                                    && let Some(win) = surface.window()
+                                {
+                                    let scale =
+                                        monitor_service.primary_monitor().dpi_scale.max(0.5);
+                                    let before = win
+                                        .with_handler::<FolderTile, _>(|t| t.metrics())
+                                        .unwrap_or_else(|| {
+                                            FolderTileMetrics::for_folder_size(
+                                                folder.size,
+                                                cell_dip.0,
+                                                cell_dip.1,
+                                            )
+                                        });
+                                    let after = FolderTileMetrics::for_folder_size(
+                                        new_size, cell_dip.0, cell_dip.1,
+                                    );
+                                    let _ = win.with_handler::<FolderTile, _>(|t| {
+                                        t.apply(updated, after, settings.show_item_count);
+                                    });
+                                    let _ = win.set_size_dips(
+                                        after.window_width() as f32,
+                                        after.window_height() as f32,
+                                    );
+                                    let r = surface.screen_rect();
+                                    let (old_w, old_h) = window_px(before, scale);
+                                    let (new_w, new_h) = window_px(after, scale);
+                                    let nx = r.left + (old_w - new_w) / 2;
+                                    let ny = r.top + (old_h - new_h) / 2;
+                                    host.move_surface(surface, nx, ny);
+                                    displacement.set_position(
+                                        &folder_id,
+                                        nx,
+                                        ny,
+                                        monitor_service.monitors(),
+                                        new_w,
+                                        new_h,
+                                        true,
+                                    );
+                                    save_position(
+                                        &mut tile_layout,
+                                        &layout_store,
+                                        &mut folder_manager,
+                                        &folder_id,
+                                        nx,
+                                        ny,
+                                    );
+                                    refresh_tile_backdrop(&mut wallpaper_service, surface, scale);
+                                }
+                            }
+                            MENU_CMD_EXIT => {
+                                let _ = post_message(
+                                    dispatch_hwnd,
+                                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            other if other >= MENU_CMD_MOVE_MONITOR_BASE => {
+                                let mon_idx = (other - MENU_CMD_MOVE_MONITOR_BASE) as usize;
+                                if let Some(target_mon) = monitors_list.get(mon_idx)
+                                    && let Some(metrics) = surface.window().and_then(|w| {
+                                        w.with_handler::<FolderTile, _>(|t| t.metrics())
+                                    })
+                                {
+                                    let scale =
+                                        monitor_service.primary_monitor().dpi_scale.max(0.5);
+                                    if let Some(old) = active_settle.take() {
+                                        let _ = old.finish(&tile_surfaces, &host);
+                                    }
+                                    if let Some((nx, ny)) = move_folder_to_monitor(
+                                        &mut displacement,
+                                        &mut tile_layout,
+                                        &layout_store,
+                                        &mut folder_manager,
+                                        &monitors_list,
+                                        &folder_id,
+                                        &target_mon.key,
+                                        metrics,
+                                        scale,
+                                    ) {
+                                        host.move_surface(surface, nx, ny);
+                                        refresh_tile_backdrop(
+                                            &mut wallpaper_service,
+                                            surface,
+                                            scale,
+                                        );
+                                        log.log_info(&format!(
+                                            "Moved folder '{}' to monitor '{}' at ({}, {})",
+                                            folder.name, target_mon.name, nx, ny
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         WM_APP_SHELL_LOST => {
             if let Some((open_idx, _)) = active_popup.take() {
                 set_tile_open(&tile_surfaces, open_idx, false);
@@ -488,9 +780,24 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
                 monitor_service.primary_monitor().dpi_scale,
             );
         }
+        WM_TIMER if wparam.0 == TILE_SETTLE_TIMER_ID => {
+            if let Some(ref mut settle) = active_settle
+                && let Some(finished_index) = settle.step(&tile_surfaces, &host)
+            {
+                active_settle = None;
+                if let Some(surface) = tile_surfaces.get(finished_index) {
+                    refresh_tile_backdrop(
+                        &mut wallpaper_service,
+                        surface,
+                        monitor_service.primary_monitor().dpi_scale,
+                    );
+                }
+            }
+        }
         _ => {}
     });
 
+    drop(active_settle);
     kill_timer(dispatch_hwnd, BACKDROP_REFRESH_TIMER_ID);
     monitor_service.dispose();
     recovery.dispose();
@@ -508,26 +815,40 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
     Ok(u8::try_from(code).unwrap_or(1))
 }
 
-/// Hosts all visible folders (the default four on a fresh dev data dir) on the
-/// desktop layer when Explorer is running and registers OLE `IDropTarget` on
-/// each tile surface.
+struct TileEventQueues {
+    pending_drops: PendingDrops,
+    pending_drag_move: PendingTilePoint,
+    pending_drag_end: PendingTilePoint,
+    pending_context_menu: PendingTilePoint,
+}
+
+/// Hosts all visible folders on the desktop layer using saved layout positions
+/// (migrating v1 → v2 once), restored backup positions, or free desktop grid
+/// cells avoiding desktop icons and other folders.
 #[allow(clippy::too_many_arguments)]
-fn create_prototype_tiles(
+fn create_desktop_tiles(
     host: &mut ProgmanOwnedHost,
     folders: &[FolderDef],
     settings: &AppSettings,
+    folder_manager: &mut FolderManager,
+    tile_layout: &mut TileLayout,
+    layout_store: &TileLayoutStore,
     monitor_service: &MonitorService,
     displacement: &mut MonitorDisplacementManager,
     dispatch_hwnd: HWND,
-    pending_drops: PendingDrops,
+    queues: TileEventQueues,
     log: &DiagnosticService,
-) -> (Vec<DesktopSurface>, Vec<FileDropRegistration>) {
+) -> (Vec<DesktopSurface>, Vec<FileDropRegistration>, (f64, f64)) {
     if !host.refresh_desktop() {
         log.log_warn(
-            "Desktop shell is not available; running without prototype folder tiles",
+            "Desktop shell is not available; running without desktop folder tiles",
             None,
         );
-        return (Vec::new(), Vec::new());
+        return (
+            Vec::new(),
+            Vec::new(),
+            (FALLBACK_CELL_WIDTH_DIP, FALLBACK_CELL_HEIGHT_DIP),
+        );
     }
 
     let primary = monitor_service.primary_monitor();
@@ -543,42 +864,131 @@ fn create_prototype_tiles(
     } else {
         1.0
     };
-    let (cell_width_dip, cell_height_dip, _grid, _icon_cells) =
+    let (cell_width_dip, cell_height_dip, desktop_grid, icon_cells) =
         read_desktop_grid(work_area, scale, log);
+    migrate_layout_to_v2(
+        tile_layout,
+        folder_manager,
+        cell_width_dip,
+        cell_height_dip,
+        scale,
+        layout_store,
+        log,
+    );
+
     let mut surfaces = Vec::with_capacity(folders.len());
     let mut drop_regs = Vec::with_capacity(folders.len());
-    let mut default_y = work_area.top + 120;
 
-    for (index, folder) in folders.iter().enumerate() {
+    // Split into already-positioned folders (placed first so unplaced ones avoid them)
+    // and unplaced folders (placed into free grid cells), matching `PocController.CreateAllTiles`.
+    let mut placed_order: Vec<(&FolderDef, Option<(i32, i32)>)> = Vec::with_capacity(folders.len());
+    let mut unplaced: Vec<&FolderDef> = Vec::new();
+    for folder in folders {
+        if let Some(saved) = tile_layout.find(&folder.id) {
+            placed_order.push((folder, Some((saved.x, saved.y))));
+        } else if has_restored_position(folder) {
+            placed_order.push((folder, Some((folder.x, folder.y))));
+        } else {
+            unplaced.push(folder);
+        }
+    }
+    for folder in unplaced {
+        placed_order.push((folder, None));
+    }
+
+    for (folder, saved_pos) in placed_order {
+        let surface_index = surfaces.len();
         let metrics =
             FolderTileMetrics::for_folder_size(folder.size, cell_width_dip, cell_height_dip);
+        let (x, y) = if let Some(pos) = saved_pos {
+            pos
+        } else {
+            let obstacles = collect_obstacles(&icon_cells, &surfaces, scale, None);
+            let spot = find_free_spot(&folder.name, metrics, scale, &desktop_grid, &obstacles, log);
+            save_position(
+                tile_layout,
+                layout_store,
+                folder_manager,
+                &folder.id,
+                spot.0,
+                spot.1,
+            );
+            spot
+        };
+
+        let click_hwnd = dispatch_hwnd;
+        let move_hwnd = dispatch_hwnd;
+        let end_hwnd = dispatch_hwnd;
+        let menu_hwnd = dispatch_hwnd;
+        let move_q = Arc::clone(&queues.pending_drag_move);
+        let end_q = Arc::clone(&queues.pending_drag_end);
+        let menu_q = Arc::clone(&queues.pending_context_menu);
+
         let tile = FolderTile::new(folder, metrics)
             .with_show_item_count(settings.show_item_count)
             .with_animations(settings.animation.clone())
             .with_on_click(move || {
-                let _ = post_message(dispatch_hwnd, WM_APP_TILE_CLICKED, WPARAM(index), LPARAM(0));
+                let _ = post_message(
+                    click_hwnd,
+                    WM_APP_TILE_CLICKED,
+                    WPARAM(surface_index),
+                    LPARAM(0),
+                );
+            })
+            .with_on_drag(
+                move |nx, ny| {
+                    if let Ok(mut g) = move_q.lock() {
+                        *g = Some((surface_index, nx, ny));
+                    }
+                    let _ = post_message(
+                        move_hwnd,
+                        WM_APP_TILE_DRAG_MOVE,
+                        WPARAM(surface_index),
+                        LPARAM(0),
+                    );
+                },
+                move |nx, ny| {
+                    if let Ok(mut g) = end_q.lock() {
+                        *g = Some((surface_index, nx, ny));
+                    }
+                    let _ = post_message(
+                        end_hwnd,
+                        WM_APP_TILE_DRAG_END,
+                        WPARAM(surface_index),
+                        LPARAM(0),
+                    );
+                },
+            )
+            .with_on_context_menu(move |sx, sy| {
+                if let Ok(mut g) = menu_q.lock() {
+                    *g = Some((surface_index, sx, sy));
+                }
+                let _ = post_message(
+                    menu_hwnd,
+                    WM_APP_TILE_CONTEXT_MENU,
+                    WPARAM(surface_index),
+                    LPARAM(0),
+                );
             });
         let size_dips = tile.window_size_dips();
-        let tile_w = (f64::from(size_dips.0) * scale).round() as i32;
-        let tile_h = (f64::from(size_dips.1) * scale).round() as i32;
-        let default_x = work_area.left + 120;
+        let (tile_w, tile_h) = window_px(metrics, scale);
         let placement = register_folder_placement(
             displacement,
             &folder.id,
-            default_x,
-            default_y,
+            x,
+            y,
             (tile_w, tile_h),
             monitors,
             &primary,
         );
-        let x = placement.absolute_x;
-        let y = placement.absolute_y;
+        let px = placement.absolute_x;
+        let py = placement.absolute_y;
 
-        match host.create_surface(&folder.id, Box::new(tile), x, y, size_dips) {
+        match host.create_surface(&folder.id, Box::new(tile), px, py, size_dips) {
             Ok(surface) => {
                 if let Some(hwnd) = surface.hwnd() {
                     let drop_hwnd_raw = dispatch_hwnd.0 as usize;
-                    let drop_queue = Arc::clone(&pending_drops);
+                    let drop_queue = Arc::clone(&queues.pending_drops);
                     match register_file_drop(hwnd, move |event| {
                         let target_hwnd = HWND(drop_hwnd_raw as *mut core::ffi::c_void);
                         match event {
@@ -586,7 +996,7 @@ fn create_prototype_tiles(
                                 let _ = post_message(
                                     target_hwnd,
                                     WM_APP_TILE_DROP_ENTER,
-                                    WPARAM(index),
+                                    WPARAM(surface_index),
                                     LPARAM(0),
                                 );
                             }
@@ -594,18 +1004,18 @@ fn create_prototype_tiles(
                                 let _ = post_message(
                                     target_hwnd,
                                     WM_APP_TILE_DROP_LEAVE,
-                                    WPARAM(index),
+                                    WPARAM(surface_index),
                                     LPARAM(0),
                                 );
                             }
                             FileDropEvent::DropFiles(paths) => {
                                 if let Ok(mut guard) = drop_queue.lock() {
-                                    guard.push((index, paths));
+                                    guard.push((surface_index, paths));
                                 }
                                 let _ = post_message(
                                     target_hwnd,
                                     WM_APP_TILE_FILES_DROPPED,
-                                    WPARAM(index),
+                                    WPARAM(surface_index),
                                     LPARAM(0),
                                 );
                             }
@@ -622,25 +1032,24 @@ fn create_prototype_tiles(
                     }
                 }
                 log.log_info(&format!(
-                    "Created prototype folder tile '{}' (id={}, host={}, pos=({}, {}))",
+                    "Created desktop folder tile '{}' (id={}, host={}, pos=({}, {}))",
                     folder.name,
                     surface.id(),
                     host.name(),
-                    x,
-                    y
+                    px,
+                    py
                 ));
                 surfaces.push(surface);
-                default_y += 140;
             }
             Err(error) => {
                 log.log_error(
-                    &format!("Could not create prototype folder tile '{}'", folder.name),
+                    &format!("Could not create desktop folder tile '{}'", folder.name),
                     Some(&error.to_string()),
                 );
             }
         }
     }
-    (surfaces, drop_regs)
+    (surfaces, drop_regs, (cell_width_dip, cell_height_dip))
 }
 
 fn set_tile_open(surfaces: &[DesktopSurface], index: usize, open: bool) {

@@ -42,16 +42,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, HICON, HTCLIENT, HTTRANSPARENT, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, KillTimer, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HICON, HTCLIENT, HTTRANSPARENT,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, KillTimer, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
     UnregisterClassW, UpdateLayeredWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_CHAR, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_POPUP, XBUTTON1, XBUTTON2,
+    WM_CAPTURECHANGED, WM_CHAR, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_POPUP, XBUTTON1, XBUTTON2,
 };
 use windows::core::{Error, PCWSTR, Result};
 
@@ -230,6 +230,22 @@ impl WindowContext {
         let _ = unsafe { ReleaseCapture() };
     }
 
+    /// Reads the current cursor position in physical screen pixels (`GetCursorPos`).
+    pub fn cursor_pos_screen(&self) -> (i32, i32) {
+        let mut pt = POINT::default();
+        // SAFETY: `pt` is a valid out pointer.
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        (pt.x, pt.y)
+    }
+
+    /// Reads the window's bounding rectangle in physical screen pixels (`GetWindowRect`).
+    pub fn window_rect_screen(&self) -> (i32, i32, i32, i32) {
+        let mut rc = RECT::default();
+        // SAFETY: `rc` is a valid out pointer for this live window.
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut rc) };
+        (rc.left, rc.top, rc.right, rc.bottom)
+    }
+
     /// Starts or resets a periodic Win32 timer on this window.
     pub fn set_timer(&self, id: usize, interval_ms: u32) {
         // SAFETY: `self.hwnd` is live; NULL timer proc posts `WM_TIMER`.
@@ -281,6 +297,9 @@ pub trait WindowHandler: std::any::Any {
     /// The mouse left the window (armed by the first `WM_MOUSEMOVE` with
     /// `TrackMouseEvent(TME_LEAVE)`).
     fn mouse_leave(&mut self, _ctx: &WindowContext) {}
+
+    /// Mouse capture was lost (`WM_CAPTURECHANGED`).
+    fn capture_changed(&mut self, _ctx: &WindowContext) {}
 
     /// A mouse button was pressed inside the window.
     fn mouse_down(&mut self, _ctx: &WindowContext, _button: MouseButton, _x: f32, _y: f32) {}
@@ -1232,6 +1251,16 @@ unsafe extern "system" fn window_proc(
                 state.tracking_mouse_leave = false;
                 let ctx = WindowContext::new(hwnd, state.dpi);
                 state.handler.mouse_leave(&ctx);
+            });
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_state(hwnd, |state| {
+                if !state.ready {
+                    return;
+                }
+                let ctx = WindowContext::new(hwnd, state.dpi);
+                state.handler.capture_changed(&ctx);
             });
             LRESULT(0)
         }

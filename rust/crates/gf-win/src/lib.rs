@@ -12,6 +12,7 @@ pub mod drop_target;
 pub mod ime;
 pub mod message_window;
 pub mod monitors;
+pub mod native_menu;
 pub mod shell;
 pub mod shell_watcher;
 pub mod wic;

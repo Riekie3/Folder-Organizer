@@ -37,6 +37,14 @@ const CUSTOM_PICTURE_DECODE_WIDTH: u32 = 192;
 
 /// Animation track key for the frosted hover/open plate fade.
 const PLATE_TRACK_KEY: u64 = 1;
+/// Animation track key for press / drag-lift box scale (`0.96` / `1.06` / `1.0`).
+const SCALE_TRACK_KEY: u64 = 2;
+/// Physical screen pixel movement before a mouse press becomes a tile drag
+/// (`FolderTile.DragThreshold = 4`).
+const DRAG_THRESHOLD_PX: i32 = 4;
+
+type DragCallback = Box<dyn FnMut(i32, i32)>;
+type ContextMenuCallback = Box<dyn FnMut(i32, i32)>;
 
 /// Solid folder back shape with tab, verbatim from `UI/FolderIconView.cs`.
 const SOLID_BACK_PATH: &str =
@@ -356,10 +364,17 @@ pub struct FolderTile {
     is_drag_over: bool,
     is_lifted: bool,
     plate_opacity: f32,
+    box_scale: f32,
     animator: Animator,
     animations: AnimationService,
     pressed: bool,
+    dragging: bool,
+    press_cursor: (i32, i32),
+    press_origin: (i32, i32),
     on_click: Option<Box<dyn FnMut()>>,
+    on_drag_move: Option<DragCallback>,
+    on_drag_end: Option<DragCallback>,
+    on_context_menu: Option<ContextMenuCallback>,
 }
 
 impl FolderTile {
@@ -384,10 +399,17 @@ impl FolderTile {
             is_drag_over: false,
             is_lifted: false,
             plate_opacity: 0.0,
+            box_scale: 1.0,
             animator: Animator::new(),
             animations: AnimationService::new(),
             pressed: false,
+            dragging: false,
+            press_cursor: (0, 0),
+            press_origin: (0, 0),
             on_click: None,
+            on_drag_move: None,
+            on_drag_end: None,
+            on_context_menu: None,
         };
         tile.update_label();
         tile
@@ -409,6 +431,24 @@ impl FolderTile {
     /// mouse button.
     pub fn with_on_click(mut self, callback: impl FnMut() + 'static) -> Self {
         self.on_click = Some(Box::new(callback));
+        self
+    }
+
+    /// Registers callbacks fired while dragging (`(new_x, new_y)` in physical
+    /// screen pixels) and when the drag ends (`(final_x, final_y)`).
+    pub fn with_on_drag(
+        mut self,
+        on_move: impl FnMut(i32, i32) + 'static,
+        on_end: impl FnMut(i32, i32) + 'static,
+    ) -> Self {
+        self.on_drag_move = Some(Box::new(on_move));
+        self.on_drag_end = Some(Box::new(on_end));
+        self
+    }
+
+    /// Registers a callback fired on right-click with physical screen `(x, y)`.
+    pub fn with_on_context_menu(mut self, callback: impl FnMut(i32, i32) + 'static) -> Self {
+        self.on_context_menu = Some(Box::new(callback));
         self
     }
 
@@ -524,6 +564,55 @@ impl FolderTile {
                 ctx.invalidate();
             }
         }
+    }
+
+    fn animate_box_scale(
+        &mut self,
+        target: f32,
+        base_ms: f64,
+        category: AnimationCategory,
+        ctx: Option<&WindowContext>,
+    ) {
+        if let Some(ctx) = ctx
+            && self.animations.should_animate(category)
+        {
+            self.animator.scale(
+                &self.animations,
+                SCALE_TRACK_KEY,
+                (f64::from(self.box_scale), f64::from(target)),
+                base_ms,
+                category,
+                Some(ctx),
+            );
+            ctx.invalidate();
+        } else {
+            self.box_scale = target;
+            self.animator
+                .set_immediate(SCALE_TRACK_KEY, f64::from(target), ctx);
+            if let Some(ctx) = ctx {
+                ctx.invalidate();
+            }
+        }
+    }
+
+    /// Lifts the folder off the desktop while dragged (`FolderTile.BeginDragLift`).
+    pub fn begin_drag_lift(&mut self, ctx: Option<&WindowContext>) {
+        if self.is_lifted {
+            return;
+        }
+        self.is_lifted = true;
+        self.update_plate(ctx);
+        self.animate_box_scale(1.06, 140.0, AnimationCategory::DragGhost, ctx);
+    }
+
+    /// Sets the folder back down after a drag (`FolderTile.EndDragLift`).
+    pub fn end_drag_lift(&mut self, ctx: Option<&WindowContext>) {
+        if !self.is_lifted {
+            return;
+        }
+        self.is_lifted = false;
+        self.update_plate(ctx);
+        self.animate_box_scale(1.0, 160.0, AnimationCategory::DragGhost, ctx);
     }
 
     fn update_label(&mut self) {
@@ -697,12 +786,54 @@ impl WindowHandler for FolderTile {
         // while keeping the outer glow margin fully click-through.
         canvas.fill_rect(rects.box_rect, Color::from_rgba8(0, 0, 0, 1));
 
-        self.icon.paint(canvas, rects.icon_rect);
-        self.paint_count_badge(canvas, rects.icon_rect);
-        canvas.draw_outlined_text(&self.name, rects.label_rect, &self.label_style);
+        let cx = (rects.box_rect.left + rects.box_rect.right) * 0.5;
+        let cy = (rects.box_rect.top + rects.box_rect.bottom) * 0.5;
+        let draw_box_contents = |c: &mut Canvas<'_>| {
+            if self.is_lifted {
+                // Soft drop shadow while lifted (`BlurRadius=24, ShadowDepth=8, Opacity=0.42, #020A24`).
+                let shadow = Color::from_rgb8(0x02, 0x0A, 0x24);
+                let icon = rects.icon_rect;
+                for (expand, alpha) in [(9.0f32, 0.06f32), (5.0, 0.11), (1.5, 0.16)] {
+                    let r = Rect::new(
+                        icon.left - expand,
+                        icon.top + 8.0 - expand,
+                        icon.right + expand,
+                        icon.bottom + 8.0 + expand,
+                    );
+                    c.fill_rounded_rect(r, 10.0 + expand * 0.5, shadow.with_alpha(alpha));
+                }
+            }
+            self.icon.paint(c, rects.icon_rect);
+            self.paint_count_badge(c, rects.icon_rect);
+            c.draw_outlined_text(&self.name, rects.label_rect, &self.label_style);
+        };
+
+        if (self.box_scale - 1.0).abs() > 0.001 {
+            let xform = Transform2D::translate(-cx, -cy)
+                .then(Transform2D::scale(self.box_scale, self.box_scale))
+                .then(Transform2D::translate(cx, cy));
+            canvas.with_transform(xform, draw_box_contents);
+        } else {
+            draw_box_contents(canvas);
+        }
     }
 
     fn mouse_move(&mut self, ctx: &WindowContext, x: f32, y: f32) {
+        if self.pressed {
+            let cur = ctx.cursor_pos_screen();
+            let dx = cur.0 - self.press_cursor.0;
+            let dy = cur.1 - self.press_cursor.1;
+            if !self.dragging && (dx.abs() >= DRAG_THRESHOLD_PX || dy.abs() >= DRAG_THRESHOLD_PX) {
+                self.dragging = true;
+                self.begin_drag_lift(Some(ctx));
+            }
+            if self.dragging
+                && let Some(on_move) = self.on_drag_move.as_mut()
+            {
+                on_move(self.press_origin.0 + dx, self.press_origin.1 + dy);
+            }
+            return;
+        }
         let inside = self.layout_rects().box_rect.contains(x, y);
         ctx.set_cursor(if inside {
             CursorKind::Hand
@@ -715,28 +846,66 @@ impl WindowHandler for FolderTile {
         }
     }
 
-    fn mouse_down(&mut self, _ctx: &WindowContext, button: MouseButton, _x: f32, _y: f32) {
+    fn mouse_down(&mut self, ctx: &WindowContext, button: MouseButton, _x: f32, _y: f32) {
         if button == MouseButton::Left {
+            self.press_cursor = ctx.cursor_pos_screen();
+            let rect = ctx.window_rect_screen();
+            self.press_origin = (rect.0, rect.1);
             self.pressed = true;
+            self.dragging = false;
+            ctx.set_capture();
+            self.animate_box_scale(0.96, 100.0, AnimationCategory::ItemPress, Some(ctx));
         }
     }
 
-    fn mouse_up(&mut self, _ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
+    fn mouse_up(&mut self, ctx: &WindowContext, button: MouseButton, x: f32, y: f32) {
+        if button == MouseButton::Right {
+            let (sx, sy) = ctx.cursor_pos_screen();
+            if let Some(on_menu) = self.on_context_menu.as_mut() {
+                on_menu(sx, sy);
+            }
+            return;
+        }
         if button == MouseButton::Left && self.pressed {
+            let was_dragging = self.dragging;
             self.pressed = false;
-            if self.layout_rects().box_rect.contains(x, y)
-                && let Some(on_click) = self.on_click.as_mut()
-            {
-                on_click();
+            self.dragging = false;
+            ctx.release_capture();
+
+            if was_dragging {
+                let cur = ctx.cursor_pos_screen();
+                let dx = cur.0 - self.press_cursor.0;
+                let dy = cur.1 - self.press_cursor.1;
+                if let Some(on_end) = self.on_drag_end.as_mut() {
+                    on_end(self.press_origin.0 + dx, self.press_origin.1 + dy);
+                }
+                self.end_drag_lift(Some(ctx));
+            } else {
+                self.animate_box_scale(1.0, 100.0, AnimationCategory::ItemPress, Some(ctx));
+                if self.layout_rects().box_rect.contains(x, y)
+                    && let Some(on_click) = self.on_click.as_mut()
+                {
+                    on_click();
+                }
             }
         }
     }
 
     fn mouse_leave(&mut self, ctx: &WindowContext) {
-        self.pressed = false;
-        if self.is_hovered {
+        if !self.pressed && self.is_hovered {
             self.is_hovered = false;
             self.update_plate(Some(ctx));
+        }
+    }
+
+    fn capture_changed(&mut self, ctx: &WindowContext) {
+        let settled_by_drag = self.dragging || self.is_lifted;
+        self.pressed = false;
+        self.dragging = false;
+        if settled_by_drag {
+            self.end_drag_lift(Some(ctx));
+        } else {
+            self.animate_box_scale(1.0, 100.0, AnimationCategory::ItemPress, Some(ctx));
         }
     }
 
@@ -745,6 +914,10 @@ impl WindowHandler for FolderTile {
             self.plate_opacity = self
                 .animator
                 .value(PLATE_TRACK_KEY, f64::from(self.target_plate_opacity()))
+                as f32;
+            self.box_scale = self
+                .animator
+                .value(SCALE_TRACK_KEY, if self.is_lifted { 1.06 } else { 1.0 })
                 as f32;
             ctx.invalidate();
         }
