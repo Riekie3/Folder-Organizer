@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
 
-use crate::config::{AppPaths, FoldersConfiguration};
+use crate::config::{AppPaths, FoldersConfiguration, parse_folders, parse_settings};
 use crate::model::{
     AppSettings, FolderColor, FolderDef, FolderItem, FolderItemType, FolderPalette, FolderSize,
 };
@@ -66,12 +66,13 @@ impl ConfigurationManager {
         let text = storage::read_with_fallback(&self.folders_path, is_valid_folders_json)
             .filter(|text| !text.trim().is_empty());
         let Some(text) = text else {
+            self.keep_unreadable_folders();
             let seeded = Self::create_default_folders();
             let _ = self.write_folders(&seeded);
             return seeded;
         };
 
-        match serde_json::from_str::<FoldersConfiguration>(&text) {
+        match parse_folders(&text) {
             Ok(mut config) if config.schema_version >= 1 => {
                 if config.schema_version < 2 {
                     self.migrate_folders_to_v2(&mut config);
@@ -79,6 +80,16 @@ impl ConfigurationManager {
                 config
             }
             _ => Self::create_default_folders(),
+        }
+    }
+
+    /// Copies a folders file nothing could be read from to
+    /// `folders.json.unreadable` before the defaults replace it, so the user's
+    /// folders can still be rescued by hand.
+    fn keep_unreadable_folders(&self) {
+        if fs::metadata(&self.folders_path).is_ok_and(|file| file.len() > 0) {
+            let copy = self.folders_path.with_extension("json.unreadable");
+            let _ = fs::copy(&self.folders_path, copy);
         }
     }
 
@@ -116,7 +127,7 @@ impl ConfigurationManager {
             return defaults;
         };
 
-        match serde_json::from_str::<AppSettings>(&text) {
+        match parse_settings(&text) {
             Ok(mut settings) if settings.schema_version >= 1 => {
                 if settings.schema_version < 2 {
                     self.migrate_settings_to_v2(&mut settings);
@@ -232,11 +243,11 @@ fn v1_preset(color_a: &str, color_b: &str) -> Option<FolderColor> {
 }
 
 fn is_valid_folders_json(text: &str) -> bool {
-    serde_json::from_str::<FoldersConfiguration>(text).is_ok_and(|doc| doc.schema_version >= 1)
+    parse_folders(text).is_ok_and(|doc| doc.schema_version >= 1)
 }
 
 fn is_valid_settings_json(text: &str) -> bool {
-    serde_json::from_str::<AppSettings>(text).is_ok_and(|doc| doc.schema_version >= 1)
+    parse_settings(text).is_ok_and(|doc| doc.schema_version >= 1)
 }
 
 #[cfg(test)]
@@ -407,6 +418,19 @@ mod tests {
         let config = manager.load_folders();
         assert_eq!(config.folders.len(), 4);
         assert!(config.folders.iter().any(|folder| folder.id == "work"));
+        // The defaults replaced the file, but what it held is not gone.
+        let kept = manager.folders_path().with_extension("json.unreadable");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "{ completely broken");
+    }
+
+    #[test]
+    fn a_null_value_does_not_replace_the_users_folders() {
+        let (_temp, manager) = temp_manager();
+        let text = r#"{"schemaVersion":2,"folders":[{"id":"mine","name":"My own","glyph":null}]}"#;
+        fs::write(manager.folders_path(), text).unwrap();
+        let config = manager.load_folders();
+        assert_eq!(config.folders.len(), 1);
+        assert_eq!(config.folders[0].name, "My own");
     }
 
     #[test]

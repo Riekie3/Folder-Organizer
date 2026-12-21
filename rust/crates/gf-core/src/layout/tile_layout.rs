@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::config::parse_layout;
 use crate::storage::{self, FileReplacer, StdFileReplacer};
 
 /// Schema 2: a position is the top-left of the folder window drawn since Stage 3,
@@ -112,7 +113,7 @@ impl TileLayoutStore {
 
     pub fn load(&self) -> TileLayout {
         match storage::read_with_fallback(&self.path, is_valid_layout_json) {
-            Some(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Some(text) => parse_layout(&text).unwrap_or_default(),
             None => TileLayout::default(),
         }
     }
@@ -125,7 +126,7 @@ impl TileLayoutStore {
 }
 
 fn is_valid_layout_json(text: &str) -> bool {
-    serde_json::from_str::<TileLayout>(text).is_ok_and(|layout| layout.schema_version >= 1)
+    parse_layout(text).is_ok_and(|layout| layout.schema_version >= 1)
 }
 
 #[cfg(test)]

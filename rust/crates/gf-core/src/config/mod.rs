@@ -5,9 +5,11 @@
 
 mod app_paths;
 mod configuration_manager;
+mod null_tolerant;
 
 pub use app_paths::AppPaths;
 pub use configuration_manager::ConfigurationManager;
+pub(crate) use null_tolerant::{parse_folders, parse_layout, parse_settings};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

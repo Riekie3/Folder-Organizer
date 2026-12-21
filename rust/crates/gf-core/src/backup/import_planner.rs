@@ -13,7 +13,7 @@ use super::manifest::BackupManifest;
 use super::path_relinker::PathRelinker;
 use super::zip_safety::{ZipSafety, extension_of};
 use super::{BackupError, CaseInsensitiveMap, eq_ignore_case};
-use crate::config::FoldersConfiguration;
+use crate::config::{FoldersConfiguration, parse_folders, parse_settings};
 use crate::folders::FolderManager;
 use crate::icons::ItemIconFiles;
 use crate::model::AppSettings;
@@ -116,8 +116,8 @@ impl ImportPlanner {
         let folders_bytes =
             read_entry_bytes(&mut archive, folders_index, ZipSafety::MAX_TOTAL_SIZE_BYTES)?;
         let folders_json = String::from_utf8_lossy(&folders_bytes);
-        let mut folders_config: FoldersConfiguration = serde_json::from_str(&folders_json)
-            .map_err(|_| {
+        let mut folders_config: FoldersConfiguration =
+            parse_folders(&folders_json).map_err(|_| {
                 BackupError::invalid_operation(
                     "Failed to parse 'folders.json' from backup archive.",
                 )
@@ -132,9 +132,9 @@ impl ImportPlanner {
                 ZipSafety::MAX_TOTAL_SIZE_BYTES,
             )?;
             let settings_json = String::from_utf8_lossy(&settings_bytes);
-            settings = match serde_json::from_str::<Option<AppSettings>>(&settings_json) {
-                Ok(Some(parsed)) => parsed,
-                Ok(None) => AppSettings::default(),
+            settings = match parse_settings(&settings_json) {
+                Ok(parsed) => parsed,
+                Err(_) if settings_json.trim() == "null" => AppSettings::default(),
                 Err(_) => {
                     return Err(BackupError::invalid_operation(
                         "Failed to parse 'settings.json' from backup archive.",
