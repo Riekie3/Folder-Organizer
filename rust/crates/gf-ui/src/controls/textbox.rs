@@ -59,6 +59,8 @@ pub struct TextBox {
     caret_visible: bool,
     dragging: bool,
     enabled: bool,
+    min_height: f32,
+    font_size: f32,
     max_chars: Option<usize>,
     clipboard: Box<dyn Clipboard>,
     on_change: Option<TextCallback>,
@@ -84,6 +86,8 @@ impl TextBox {
             caret_visible: true,
             dragging: false,
             enabled: true,
+            min_height: Self::MIN_HEIGHT,
+            font_size: Self::FONT_SIZE,
             max_chars: None,
             clipboard: Box::new(SystemClipboard),
             on_change: None,
@@ -104,6 +108,16 @@ impl TextBox {
 
     pub fn with_max_chars(mut self, max_chars: usize) -> Self {
         self.max_chars = Some(max_chars);
+        self
+    }
+
+    pub fn with_min_height(mut self, min_height: f32) -> Self {
+        self.min_height = min_height.max(24.0);
+        self
+    }
+
+    pub fn with_font_size(mut self, font_size: f32) -> Self {
+        self.font_size = font_size.max(8.0);
         self
     }
 
@@ -164,15 +178,15 @@ impl TextBox {
         )
     }
 
-    fn text_style(color: Color) -> TextStyle {
-        TextStyle::body(Self::FONT_SIZE, color)
+    fn text_style(&self, color: Color) -> TextStyle {
+        TextStyle::body(self.font_size, color)
             .with_ellipsis(false)
             .with_vertical_center(true)
     }
 
     fn build_layout(&self, color: Color) -> Option<TextLayout> {
         let inner_h = self.text_rect().height().max(20.0);
-        TextLayout::new(&self.text, 100_000.0, inner_h, &Self::text_style(color)).ok()
+        TextLayout::new(&self.text, 100_000.0, inner_h, &self.text_style(color)).ok()
     }
 
     fn ensure_caret_visible(&mut self, window: Option<&WindowContext>) {
@@ -358,7 +372,7 @@ impl Widget for TextBox {
         } else {
             220.0
         };
-        constraints.constrain(Size::new(w, Self::MIN_HEIGHT))
+        constraints.constrain(Size::new(w, self.min_height))
     }
 
     fn arrange(&mut self, bounds: Rect) {
@@ -393,8 +407,9 @@ impl Widget for TextBox {
             t.chrome_control_border
         };
 
+        let radius = (self.bounds.height() * 0.5).max(12.0);
         ctx.canvas
-            .fill_rounded_rect(self.bounds, 18.0, bg.with_alpha(bg.a * op));
+            .fill_rounded_rect(self.bounds, radius, bg.with_alpha(bg.a * op));
         let br = Rect::new(
             self.bounds.left + 0.5,
             self.bounds.top + 0.5,
@@ -402,7 +417,7 @@ impl Widget for TextBox {
             self.bounds.bottom - 0.5,
         );
         ctx.canvas
-            .draw_rounded_rect(br, 18.0, border.with_alpha(border.a * op), 1.0);
+            .draw_rounded_rect(br, radius, border.with_alpha(border.a * op), 1.0);
 
         let inner = self.text_rect();
         let fg = t.chrome_text.with_alpha(t.chrome_text.a * op);
@@ -415,7 +430,7 @@ impl Widget for TextBox {
         let show_caret = focused && self.caret_visible;
 
         if self.text.is_empty() && !self.placeholder.is_empty() && !focused {
-            let ph_style = Self::text_style(placeholder_fg).with_ellipsis(true);
+            let ph_style = self.text_style(placeholder_fg).with_ellipsis(true);
             ctx.canvas.draw_text(&self.placeholder, inner, &ph_style);
             return;
         }
@@ -440,7 +455,7 @@ impl Widget for TextBox {
                     if !self.text.is_empty() {
                         canvas.draw_text_layout(&layout, 0.0, 0.0, fg, 0.0);
                     } else if !self.placeholder.is_empty() {
-                        let ph_style = Self::text_style(placeholder_fg);
+                        let ph_style = self.text_style(placeholder_fg);
                         canvas.draw_text(
                             &self.placeholder,
                             Rect::from_xywh(0.0, 0.0, inner.width(), inner.height()),

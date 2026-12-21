@@ -49,7 +49,7 @@ use gf_ui::anim::AnimationService;
 use gf_ui::appearance::AppearanceService;
 use gf_ui::dialogs::{
     GlassMessageBox, GlassMessageBoxOptions, GlassMessageButtons, GlassMessageKind,
-    GlassMessageResult,
+    GlassMessageResult, GlassPromptDialog,
 };
 use gf_ui::glass::window::{GlassWindow, GlassWindowOptions};
 use gf_ui::menu::{GlassMenuItem, show_glass_menu};
@@ -743,8 +743,41 @@ fn run_ui(
                     PopupItemAction::OpenLocation(item) => {
                         let _ = ShellLauncher::open_location(&item);
                     }
-                    PopupItemAction::Rename(_item) => {
-                        log.log_debug("Item rename prompt wired in R7.3");
+                    PopupItemAction::Rename(item) => {
+                        if let Some(open) = active_popup.as_ref()
+                            && let Some(surface) = tile_surfaces.get(open.tile_index)
+                        {
+                            let folder_id = surface.id().to_owned();
+                            let _ = open
+                                .window
+                                .with_handler::<FolderPopup, _>(|p| p.set_showing_dialog(true));
+                            let new_name = GlassPromptDialog::show(
+                                Some(open.window.hwnd()),
+                                &appearance_service,
+                                "Rename Item",
+                                &item.display_name,
+                                None,
+                            );
+                            let _ = open
+                                .window
+                                .with_handler::<FolderPopup, _>(|p| p.set_showing_dialog(false));
+                            open.window.show();
+                            if let Some(name) = new_name
+                                && name != item.display_name
+                                && folder_manager.rename_item(&folder_id, &item.id, Some(&name))
+                                && let Some(updated) =
+                                    folder_manager.get_folder(&folder_id).cloned()
+                            {
+                                let _ = open.window.with_handler_ctx::<FolderPopup, _>(|p, ctx| {
+                                    p.refresh_folder(updated.clone(), ctx);
+                                });
+                                open.window.invalidate();
+                                log.log_info(&format!(
+                                    "Renamed item '{}' to '{name}'",
+                                    item.display_name
+                                ));
+                            }
+                        }
                     }
                     PopupItemAction::ChangeIcon(item) => {
                         if let Some(open) = active_popup.as_ref()
@@ -1204,7 +1237,41 @@ fn run_ui(
                                     LPARAM(0),
                                 );
                             }
-                            MENU_CMD_RENAME | MENU_CMD_APPEARANCE | MENU_CMD_SETTINGS => {
+                            MENU_CMD_RENAME => {
+                                if let Some(new_name) = GlassPromptDialog::show(
+                                    tile_hwnd,
+                                    &appearance_service,
+                                    "Rename Folder",
+                                    &folder.name,
+                                    None,
+                                ) && new_name != folder.name
+                                    && folder_manager.rename_folder(&folder_id, &new_name)
+                                    && let Some(updated) =
+                                        folder_manager.get_folder(&folder_id).cloned()
+                                {
+                                    if let Some(win) =
+                                        tile_surfaces.get(index).and_then(DesktopSurface::window)
+                                    {
+                                        let _ = win.with_handler::<FolderTile, _>(|t| {
+                                            let m = t.metrics();
+                                            t.apply(&updated, m, settings.show_item_count);
+                                        });
+                                        win.invalidate();
+                                    }
+                                    if let Some(open) = active_popup.as_ref()
+                                        && open.tile_index == index
+                                    {
+                                        let _ = open.window.with_handler_ctx::<FolderPopup, _>(
+                                            |p, ctx| p.refresh_folder(updated.clone(), ctx),
+                                        );
+                                        open.window.invalidate();
+                                    }
+                                    log.log_info(&format!(
+                                        "Renamed folder '{folder_id}' to '{new_name}'"
+                                    ));
+                                }
+                            }
+                            MENU_CMD_APPEARANCE | MENU_CMD_SETTINGS => {
                                 log.log_debug(&format!(
                                     "Menu action {cmd} for '{}' wired in Phase 7/8 dialogs",
                                     folder.name

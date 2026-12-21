@@ -2,6 +2,8 @@
 //! sidebar navigation items matching `Themes/Controls.xaml`.
 
 use std::any::Any;
+use std::cell::Cell;
+use std::rc::Rc;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE};
 
@@ -215,6 +217,7 @@ pub struct Button {
     label: String,
     kind: ButtonKind,
     enabled: bool,
+    enabled_cell: Option<Rc<Cell<bool>>>,
     pressed: bool,
     min_width: f32,
     tooltip: Option<String>,
@@ -249,12 +252,22 @@ impl Button {
             label: label.into(),
             kind,
             enabled: true,
+            enabled_cell: None,
             pressed: false,
             min_width: 52.0,
             tooltip: None,
             on_click: None,
             bounds: Rect::default(),
         }
+    }
+
+    pub fn with_enabled_cell(mut self, cell: Rc<Cell<bool>>) -> Self {
+        self.enabled_cell = Some(cell);
+        self
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled && self.enabled_cell.as_ref().is_none_or(|c| c.get())
     }
 
     pub fn with_min_width(mut self, min_width: f32) -> Self {
@@ -293,7 +306,7 @@ impl Button {
     }
 
     fn invoke(&mut self) {
-        if self.enabled
+        if self.is_enabled()
             && let Some(cb) = self.on_click.as_mut()
         {
             cb();
@@ -307,11 +320,11 @@ impl Widget for Button {
     }
 
     fn enabled(&self) -> bool {
-        self.enabled
+        self.is_enabled()
     }
 
     fn focusable(&self) -> bool {
-        self.enabled
+        self.is_enabled()
     }
 
     fn measure(&mut self, constraints: Constraints) -> Size {
@@ -343,7 +356,7 @@ impl Widget for Button {
     }
 
     fn cursor(&self, _x: f32, _y: f32) -> CursorKind {
-        if self.enabled {
+        if self.is_enabled() {
             CursorKind::Hand
         } else {
             CursorKind::Arrow
@@ -355,11 +368,12 @@ impl Widget for Button {
     }
 
     fn paint(&self, ctx: &mut PaintCtx<'_, '_>) {
-        let hovered = self.enabled && ctx.is_hovered(self.id);
-        let focused = self.enabled && ctx.is_focused(self.id);
-        let pressed = self.enabled && self.pressed;
+        let enabled = self.is_enabled();
+        let hovered = enabled && ctx.is_hovered(self.id);
+        let focused = enabled && ctx.is_focused(self.id);
+        let pressed = enabled && self.pressed;
         let t = ctx.theme;
-        let opacity = if self.enabled { 1.0 } else { 0.45 };
+        let opacity = if enabled { 1.0 } else { 0.45 };
 
         match self.kind {
             ButtonKind::Icon(path_str) => {
@@ -490,7 +504,7 @@ impl Widget for Button {
     }
 
     fn on_event(&mut self, event: &Event, _ctx: &mut EventCtx<'_>) -> EventResponse {
-        if !self.enabled {
+        if !self.is_enabled() {
             return EventResponse::IGNORED;
         }
         match *event {
