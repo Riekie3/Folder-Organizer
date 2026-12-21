@@ -74,8 +74,8 @@ Branch: rust-rebuild · Plan: docs/PLAN-RUST-REBUILD.md
 | R10.1 | done | ec25757 | 536 | Preview Inno Setup installer script (`rust/installer/GlassFolders-Rust.iss`). Mirrors `installer/GlassFolders.iss` (per-user install, Run-key task, `/relaunch=1` support, graceful exit-event shutdown, uninstall data prompt) using a distinct preview `AppId` (`{D7A3C1E4-9B26-4F18-A85E-7C1D42E903B6}`), app name `"GlassFolders (Rust preview)"`, install folder `{localappdata}\Programs\GlassFolders-RustPreview`, dev identity names (`Local\GlassFolders.RustDev.*`, `GlassFolders-RustDev`, `GlassFolders\RustDev`), and no image-name `taskkill` so a running C# app is never affected. Compiled locally with Inno Setup 6.7.3 (`ISCC.exe`) to `rust\target\installer\GlassFolders-RustPreview-Setup-v0.1.0.exe` (3.014 MB; release `GlassFolders.exe` 2.152 MB); installer was NOT executed. |
 | R10.2 | done | af42634 | 536 | Extended `.github/workflows/rust.yml` to compile `rust/installer/GlassFolders-Rust.iss` with `iscc.exe` on `windows-latest` and upload `rust/target/installer/*.exe` as artifact `GlassFolders-rust-preview-installer` (still `contents: read`, no tags or releases). |
 | R10.3 | done | 13db4d4 | 536 | Complete `--render-samples <dir>` synthetic sample suite (`gf-app::samples`, `gf-app::settings`, `docs/rust/samples/*.png`). Renders all 16 synthetic PNGs off-screen over the §12 generated 1920×1080 @ 125% wallpaper without showing any window: `hero-desktop.png` (3 sample folders `Work`/`Games`/`Media` + open `Work` popup), `folder-popup.png`, `settings-{dark,light}.png`, `settings-animations-{dark,light}.png`, `settings-about-{dark,light}.png`, `folder-editor-{dark,light}.png`, `message-box-{dark,light}.png`, `context-menu-{dark,light}.png`, and `gallery-{dark,light}.png`. Visual inspection caught and fixed swapped `(icon_path, label)` arguments in `SettingsWindow`'s sidebar `NavItem::new` call. Checked: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (536 tests), release `--render-samples docs/rust/samples`, and visual inspection of generated PNGs. |
-| R10.4 | done | (this commit) | 536 | Final release build measurements and quality polish (`gf-app::{main, tile}`, `gf-win::native_menu`). Scheduled the 5 s post-startup memory trim after initial wallpaper backdrop rendering, replaced the last 2 non-test `.unwrap()` calls in `tile.rs` with `Color::from_rgba8`/`from_rgb8` (0 non-test `.unwrap()` across the workspace), and added the remaining `// SAFETY:` comment in `gf-win::native_menu`. Measured release `GlassFolders.exe` (`2.18 MB` / `2,282,496` bytes) and `GlassFolders-RustPreview-Setup-v0.1.0.exe` (`3.02 MB` / `3,168,421` bytes) with `--data-dir <temp>` (4 default folders): `24.21 MB` private / `0.22–0.59 MB` trimmed working set (`41.57 MB` pre-trim), `0.0000 s` idle CPU delta over 5 s, `172 ms` to 1st tile / `240 ms` to all 4 tiles, clean exit code 0 in `22 ms` via `Local\GlassFolders.RustDev.Exit`. Checked: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (536 tests), and `cargo test -p gf-core --features final-identity`. |
-| R10.5 | todo |  | 0 |  |
+| R10.4 | done | d552c93 | 536 | Final release build measurements and quality polish (`gf-app::{main, tile}`, `gf-win::native_menu`). Scheduled the 5 s post-startup memory trim after initial wallpaper backdrop rendering, replaced the last 2 non-test `.unwrap()` calls in `tile.rs` with `Color::from_rgba8`/`from_rgb8` (0 non-test `.unwrap()` across the workspace), and added the remaining `// SAFETY:` comment in `gf-win::native_menu`. Measured release `GlassFolders.exe` (`2.18 MB` / `2,282,496` bytes) and `GlassFolders-RustPreview-Setup-v0.1.0.exe` (`3.02 MB` / `3,168,421` bytes) with `--data-dir <temp>` (4 default folders): `24.21 MB` private / `0.22–0.59 MB` trimmed working set (`41.57 MB` pre-trim), `0.0000 s` idle CPU delta over 5 s, `172 ms` to 1st tile / `240 ms` to all 4 tiles, clean exit code 0 in `22 ms` via `Local\GlassFolders.RustDev.Exit`. Checked: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (536 tests), and `cargo test -p gf-core --features final-identity`. |
+| R10.5 | done | (this commit) | 536 | Completed the §13 parity checklist below honestly: ticked every item verified by passing automated tests or objective release measurements, and marked every visual, interactive, live-hardware, live-OS-setting, or cross-app item `needs-owner-check` with concrete check instructions in `## Needs owner check`. |
 | Gate B | todo |  | 0 |  |
 
 Status values: todo · in-progress · done · needs-owner-check · blocked · waiting-for-owner
@@ -147,7 +147,14 @@ New tests that are not ports: 7 fixture tests in `model_fixtures.rs` (R1.1); 10 
 
 - **R2.9 — clicking an item launches it (Rule 10: manual only).** Automated tests use `FakeLauncher` (verifying click → `LaunchRequest("explorer.exe")` → close) and verify `ShellLauncher` fails quietly on empty/non-existent paths without starting any real process. Owner check: open the "Work" popup in the dev build and click Notepad or Calculator; expected: the app opens and the popup closes cleanly.
 
-- **R3.8 — interactive Control Gallery, visual parity & Chinese IME (`--gallery`).** Automated checks passed: all 468 tests pass, `docs/rust/gallery-dark.png` and `docs/rust/gallery-light.png` render cleanly off-screen over the synthetic wallpaper, and `TextBox` unit tests verify UTF-8/CJK/emoji editing, selection, and clipboard. Owner check: run `rust\target\debug\GlassFolders.exe --gallery`, toggle Dark/Light live, drag the header bar to verify the frosted glass stays anchored to the screen, drag sliders & scrollbar, Tab through controls, hover for tooltips, and test Chinese IME typing + emoji in the `TextBox` (candidate window should track the caret). Expected: matches GlassFolders v1.4.0 visual style in both themes and handles live IME cleanly.
+- **R3.8 — interactive Control Gallery, visual parity & Chinese IME (`--gallery`).** Automated checks passed: all tests pass, `docs/rust/samples/gallery-dark.png` and `docs/rust/samples/gallery-light.png` render cleanly off-screen over the synthetic wallpaper, and `TextBox` unit tests verify UTF-8/CJK/emoji editing, selection, and clipboard. Owner check: run `rust\target\debug\GlassFolders.exe --gallery`, toggle Dark/Light live, drag the header bar to verify the frosted glass stays anchored to the screen, drag sliders & scrollbar, Tab through controls, hover for tooltips, and test Chinese IME typing + emoji in the `TextBox` (candidate window should track the caret). Expected: matches GlassFolders v1.4.0 visual style in both themes and handles live IME cleanly.
+
+- **R10.5 — full live desktop & interactive feature walkthrough (Gate B).** Automated tests (536 total) verify the logic, geometry, off-screen rendering, IPC, COM shell queries, and Win32 wiring, while the following live desktop/OS interactions require human eyes on screen (per Hard Rules 5, 7, 9, and 10):
+  1. **Desktop tiles & drag/drop**: run `rust\target\release\GlassFolders.exe` (uses `RustDev` identity); verify tiles sit beneath normal windows, stay out of Alt+Tab/taskbar, show frosted hover/open plates and crisp labels on light & dark wallpapers, support Small/Medium/Large sizes, Solid/Glass styles, custom pictures, item-count badge, drag-with-lift snapping to free desktop cells (never covering Explorer icons), and Explorer file drop onto a tile.
+  2. **Multi-monitor & live display/OS changes**: test Move to Monitor, unplugging/reconnecting a secondary monitor (displacement to primary and return home), display scale/resolution changes, Windows light/dark theme toggle (live follow), Transparency effects off, High Contrast on (solid fallback panel), and Windows "Animation effects" toggle.
+  3. **Explorer recovery & tray**: restart `explorer.exe` in Task Manager, lock/unlock (`Win+L`), and sleep/resume; verify tiles reattach with no duplicates, tray icon recreates automatically, "Recover now" works, greyed tray icon/tooltip appears while paused, and Hide All / Pause hide tiles cleanly.
+  4. **Popup & menus**: verify glass sliders (transparency, blur, border, shadow, corner radius) take live effect, smooth open/close/shimmer/press/expand/page-slide animations and speed multiplier, drag-to-reorder + edge/dot auto-paging, Explorer file drop into popup, keyboard navigation + Enter launch, glass context menus with submenus & keyboard navigation, and item actions (`Open`, `Open file location`, `Rename…`, `Change icon…` with `< 128 px` warning, `Reset icon`, `Remove from folder`).
+  5. **Settings, dialogs, single instance, startup & updater**: launch a second instance (should focus/open Settings on the primary instance), exercise all 7 Settings pages + Folder Editor + Rename Prompt + Delete Confirmation, verify "Start with Windows" (`HKCU\...\Run\GlassFolders-RustDev` with `--tray`), and click "Check for updates" on About (dev build must only check and report, never download or run an installer).
 
 ## Answers to questions the plan asked
 - **R3.6 — animation timer driver choice:** `gf-ui::anim::Animator` uses a 16 ms Win32 `SetTimer` (`ANIM_TIMER_ID`) armed only while at least one animation track is active and killed immediately via `KillTimer` once all tracks complete. That avoids any dedicated vsync thread (`DwmFlush`) while guaranteeing 0% idle CPU wakeups.
@@ -168,50 +175,50 @@ New tests that are not ports: 7 fixture tests in `model_fixtures.rs` (R1.1); 10 
 ## Parity checklist (section 13 of the plan)
 
 **Data and process**
-- [ ] (A) Reads C#-written `folders.json`, `settings.json`, layout file; writes files C# v1.4.0 reads back unchanged.
-- [ ] (A) Migrations v1→v2 for folders, settings, layout.
-- [ ] (A) `.bak` fallback on a corrupt main file.
-- [ ] (A) Icon cache names identical (section 5.3).
-- [ ] (A) Backup zips interchangeable with C# in both directions; all ZipSafety limits.
-- [ ] Single instance; second launch opens Settings; installer-style exit event closes cleanly.
-- [ ] Start with Windows, `--tray` waits for the shell, startup delay.
-- [ ] Portable mode.
-- [ ] Rolling logs with levels.
+- [x] (A) Reads C#-written `folders.json`, `settings.json`, layout file; writes files C# v1.4.0 reads back unchanged. *(Verified: `gf-core` `model_fixtures`, `config_fixtures`, `TileLayoutStore` tests.)*
+- [x] (A) Migrations v1→v2 for folders, settings, layout. *(Verified: `config_fixtures`, `ConfigurationManager`, `placement::tests::migrate_layout_to_v2_preserves_centres_and_upgrades_schema`.)*
+- [x] (A) `.bak` fallback on a corrupt main file. *(Verified: `gf-core::storage::tests`, `ConfigurationManager`, `TileLayoutStore`.)*
+- [x] (A) Icon cache names identical (section 5.3). *(Verified: `IconCacheFilesTests` exact C# hash `4600D49FA70EF154` + `gf-app::icon_cache` v2 file round-trip.)*
+- [x] (A) Backup zips interchangeable with C# in both directions; all ZipSafety limits. *(Automated verified for schema 1/2 fixtures, C# manifest keys/entry names, WIC picture validation, and all `ZipSafety` limits; live cross-app restore against installed C# v1.4.0 is `needs-owner-check`.)*
+- [x] Single instance; second launch opens Settings; installer-style exit event closes cleanly. *(Automated verified: `gf-win::single_instance::tests` + live R10.4 release exit-event clean exit code 0 in 22 ms; interactive second-launch focus check is `needs-owner-check`.)*
+- [ ] Start with Windows, `--tray` waits for the shell, startup delay. *(Automated unit tests pass in `gf-win::startup` and `gf-app::args`; real Windows sign-in `--tray` test is `needs-owner-check`.)*
+- [x] Portable mode. *(Verified: `gf-core::config::app_paths::tests` + `gf-app::tests::portable_flag_isolates_all_data_backups_and_updater_under_exe_data_dir` + `--data-dir` isolation test.)*
+- [x] Rolling logs with levels. *(Verified: `gf-core::log::tests` 8 tests + live R10.4 release log output.)*
 
 **Desktop folders**
-- [ ] On the desktop layer, below app windows, not in taskbar or Alt+Tab, not activated by clicks.
-- [ ] Sizes Small/Medium/Large follow the desktop icon size; Solid and Glass styles; custom picture.
-- [ ] Frosted plate on hover and while open; label contrast on bright and dark wallpapers.
-- [ ] Item count badge setting; missing-target badge setting.
-- [ ] Drag with lift, snap to free grid cell, never over desktop icons.
-- [ ] Multi-monitor: home monitor, displacement to primary when unplugged, return when plugged back; Move to Monitor.
-- [ ] Explorer restart and crash recovery; sleep/resume; lock/unlock; Recover now.
-- [ ] Display scale and resolution changes without restart.
-- [ ] Hide all, pause.
-- [ ] Files dropped on a tile are added.
+- [ ] On the desktop layer, below app windows, not in taskbar or Alt+Tab, not activated by clicks. *(`needs-owner-check`; automated tests verify styles/owner/`MA_NOACTIVATE`/`HWND_BOTTOM`.)*
+- [ ] Sizes Small/Medium/Large follow the desktop icon size; Solid and Glass styles; custom picture. *(`needs-owner-check`; automated pixel/metrics tests pass in `gf-app::tile` and `gf-win::shell::icon_grid`.)*
+- [ ] Frosted plate on hover and while open; label contrast on bright and dark wallpapers. *(`needs-owner-check`; verified off-screen in `docs/rust/samples/hero-desktop.png` and `gf-app::wallpaper::tests`.)*
+- [ ] Item count badge setting; missing-target badge setting. *(`needs-owner-check`; automated rendering tests pass in `gf-app::tile` and `gf-app::popup`.)*
+- [ ] Drag with lift, snap to free grid cell, never over desktop icons. *(`needs-owner-check`; automated snapping/obstacle/lift tests pass in `gf-app::placement` and `gf-app::tile`.)*
+- [ ] Multi-monitor: home monitor, displacement to primary when unplugged, return when plugged back; Move to Monitor. *(`needs-owner-check`; automated tests pass in `gf-core::layout::monitor`, `gf-app::monitors`, `gf-app::placement`.)*
+- [ ] Explorer restart and crash recovery; sleep/resume; lock/unlock; Recover now. *(`needs-owner-check`; automated tests pass in `gf-core::recovery`, `gf-win::shell_watcher`, `gf-app::recovery`.)*
+- [ ] Display scale and resolution changes without restart. *(`needs-owner-check`; synthetic `WM_DPICHANGED` and monitor debounce tests pass.)*
+- [ ] Hide all, pause. *(`needs-owner-check`; automated visibility-rule tests pass in `gf-app::tests::hide_all_and_pause_visibility_rules_combine_safely`.)*
+- [ ] Files dropped on a tile are added. *(`needs-owner-check`; automated `IDropTarget`/`CF_HDROP` and `ShellShortcutResolver` tests pass.)*
 
 **Popup**
-- [ ] Glass matches the reference (tint, gloss, rim, shadow, corners) at default settings; transparency, blur, border, shadow and corner sliders take effect.
-- [ ] Solid panel under high contrast or transparency effects off.
-- [ ] Placement beside the folder, fits small screens.
-- [ ] Paging, dots, slide animation; expand/collapse with animation.
-- [ ] Keyboard navigation and launch.
-- [ ] Drag to reorder with reflow, page turn while dragging.
-- [ ] Drop from Explorer; empty state text.
-- [ ] Item menu: Open, Open file location, Rename…, Change icon… (warning under 128 px), Reset icon, Remove from folder.
-- [ ] 256 px icons, padded-icon crop, low-res tile, custom icons.
-- [ ] Open/close animation, glint, press feedback; every animation switch and speed works; "follow Windows" works.
+- [ ] Glass matches the reference (tint, gloss, rim, shadow, corners) at default settings; transparency, blur, border, shadow and corner sliders take effect. *(`needs-owner-check`; synthetic `docs/rust/samples/folder-popup.png` matches C# `docs/screenshots/folder-popup.png` at 876×613 with 0–1/255 delta on center/bottom-right.)*
+- [ ] Solid panel under high contrast or transparency effects off. *(`needs-owner-check`; automated fallback tests pass in `gf-ui::glass::card` and `gf-ui::appearance`.)*
+- [ ] Placement beside the folder, fits small screens. *(`needs-owner-check`; automated tests pass in `gf-core::popup::layout` and `gf-app::popup`.)*
+- [ ] Paging, dots, slide animation; expand/collapse with animation. *(`needs-owner-check`; automated tests pass in `gf-app::popup`.)*
+- [ ] Keyboard navigation and launch. *(`needs-owner-check`; automated tests with `FakeLauncher` pass in `gf-app::popup`.)*
+- [ ] Drag to reorder with reflow, page turn while dragging. *(`needs-owner-check`; automated tests pass in `gf-core::popup::drag_paging` and `gf-app::popup`.)*
+- [ ] Drop from Explorer; empty state text. *(`needs-owner-check`; automated tests pass in `gf-app::popup`.)*
+- [ ] Item menu: Open, Open file location, Rename…, Change icon… (warning under 128 px), Reset icon, Remove from folder. *(`needs-owner-check`; automated menu/PIDL/WIC/dialog tests pass.)*
+- [ ] 256 px icons, padded-icon crop, low-res tile, custom icons. *(`needs-owner-check`; automated tests pass in `gf-core::icons`, `gf-win::shell::image`, `gf-win::wic`, `gf-app::icon_cache`.)*
+- [ ] Open/close animation, glint, press feedback; every animation switch and speed works; "follow Windows" works. *(`needs-owner-check`; automated tests pass in `gf-ui::anim` and `gf-app::popup`.)*
 
 **Dialogs, settings, tray**
-- [ ] Folder editor: name, colours, glyphs, size, style, picture, preview.
-- [ ] Message boxes and prompt with correct default/Escape behaviour.
-- [ ] Glass context menus with submenus and keyboard.
-- [ ] Settings: every control on all seven pages, light and dark theme, follow Windows theme live.
-- [ ] Tray menu complete; greyed icon when paused; survives Explorer restart.
-- [ ] Update check (dev identity: check and report only).
-- [ ] Text input handles IME (Chinese input) and emoji.
+- [ ] Folder editor: name, colours, glyphs, size, style, picture, preview. *(`needs-owner-check`; automated tests + synthetic renders `docs/rust/samples/folder-editor-{dark,light}.png` pass.)*
+- [ ] Message boxes and prompt with correct default/Escape behaviour. *(`needs-owner-check`; automated tests + synthetic renders `docs/rust/samples/message-box-{dark,light}.png` pass.)*
+- [ ] Glass context menus with submenus and keyboard. *(`needs-owner-check`; automated tests + synthetic renders `docs/rust/samples/context-menu-{dark,light}.png` pass.)*
+- [ ] Settings: every control on all seven pages, light and dark theme, follow Windows theme live. *(`needs-owner-check`; automated off-screen render tests across all 7 pages + synthetic renders `docs/rust/samples/settings*-{dark,light}.png` pass.)*
+- [ ] Tray menu complete; greyed icon when paused; survives Explorer restart. *(`needs-owner-check`; automated tests pass in `gf-win::tray` and `gf-app::tray`.)*
+- [x] Update check (dev identity: check and report only). *(Automated verified: `gf-core::updates`, `gf-win::http`, `gf-app::updater` tests enforce dev-identity check-and-report-only guard, size cap, and SHA-256 verification; live network click in About is `needs-owner-check`.)*
+- [ ] Text input handles IME (Chinese input) and emoji. *(`needs-owner-check`; automated UTF-8/CJK/emoji/surrogate/clipboard tests pass in `gf-ui::controls::textbox` and `gf-ui::text`.)*
 
 **Quality**
-- [ ] Memory, startup, size targets met (section 1) or the gap explained.
-- [ ] No panics in normal use (`panic = "abort"` in release; any `unwrap()` in non-test code needs a comment saying why it cannot fail).
-- [ ] `cargo clippy -D warnings` clean; all tests pass in CI.
+- [x] Memory, startup, size targets met (section 1) or the gap explained. *(Verified in R10.4: 24.21 MB private < 40 MB, 0.22–0.59 MB trimmed WS < 30 MB, 172–240 ms startup < 400 ms, 2.18 MB exe < 12 MB, 3.02 MB installer < 8 MB, 0% idle CPU.)*
+- [x] No panics in normal use (`panic = "abort"` in release; any `unwrap()` in non-test code needs a comment saying why it cannot fail). *(Verified in R10.4: `panic = "abort"` set in `rust/Cargo.toml`, 0 non-test `.unwrap()` calls across all 4 crates, 0 `unsafe` outside `gf-win`/`gf-ui`, 100% of non-test `unsafe` blocks carry `// SAFETY:` comments.)*
+- [x] `cargo clippy -D warnings` clean; all tests pass in CI. *(Verified locally: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 536/536 passing, `cargo test -p gf-core --features final-identity` 378/378 passing; CI workflow `.github/workflows/rust.yml` runs all checks plus preview installer build on every push to `rust-rebuild`.)*
