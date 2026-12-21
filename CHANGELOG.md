@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A popup flashed when it opened.** For one frame the window showed the finished popup, then it shrank to nothing and grew again, which looked like a jump or flicker, most on the first open. The popup now draws its starting picture (small and see-through) before the window appears, and loads its saved icons before it appears too.
+
 ## [2.0.0] - 2026-12-21
 
 GlassFolders is rebuilt in Rust. It looks and works the same, starts faster, uses less memory and no longer needs .NET.

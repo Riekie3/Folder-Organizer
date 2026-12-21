@@ -1699,8 +1699,12 @@ impl FolderPopup {
         // now, while the window is still hidden. Done after it appeared, it froze
         // the open animation after its first frame, and the popup jumped.
         let prepared = prepare(&window);
-        window.show();
+        // Start the animation and draw its first picture (a tiny, see-through card)
+        // before the window appears. Shown first, the window flashed the finished
+        // popup for a frame, then shrank to nothing and grew again.
         let _ = window.with_handler_ctx::<Self, _>(|p, ctx| p.play_open(ctx));
+        let _ = window.redraw_now();
+        window.show();
         Ok((window, prepared))
     }
 
