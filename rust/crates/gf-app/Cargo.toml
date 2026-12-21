@@ -9,6 +9,11 @@ build = "build.rs"
 name = "GlassFolders"
 path = "src/main.rs"
 
+[features]
+# The released app's names and data folders. Off by default, so a build for
+# testing never touches an installed copy.
+final-identity = ["gf-core/final-identity"]
+
 [dependencies]
 gf-core = { path = "../gf-core" }
 gf-ui = { path = "../gf-ui" }

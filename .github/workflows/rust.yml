@@ -1,8 +1,10 @@
-name: Rust Rebuild
+name: Rust
 
 on:
   push:
-    branches: [ rust-rebuild ]
+    branches: [ main, rust-rebuild ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -10,7 +12,7 @@ permissions:
 
 jobs:
   rust:
-    name: Build & Test Rust Rebuild
+    name: Build & Test Rust
     runs-on: windows-latest
 
     defaults:

@@ -495,6 +495,17 @@ mod tests {
     }
 
     #[test]
+    fn the_exe_file_carries_the_app_version() {
+        let rc = include_str!("../app.rc");
+        let version = env!("CARGO_PKG_VERSION");
+        let numbers = format!("{},0", version.replace('.', ","));
+        assert!(rc.contains(&format!("FILEVERSION {numbers}")));
+        assert!(rc.contains(&format!("PRODUCTVERSION {numbers}")));
+        assert!(rc.contains(&format!("\"FileVersion\", \"{version}\"")));
+        assert!(rc.contains(&format!("\"ProductVersion\", \"{version}\"")));
+    }
+
+    #[test]
     fn can_install_in_place_always_false_in_dev_or_portable_or_without_uninstaller() {
         let dir = std::env::temp_dir().join(format!("gf-r92-unins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

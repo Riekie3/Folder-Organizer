@@ -18,19 +18,21 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v7
 
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Restore Dependencies
-        run: dotnet restore GlassFolders.sln
-
-      - name: Build Release Binaries
-        run: dotnet build GlassFolders.sln --configuration Release --no-restore -warnaserror
+      - name: Lint
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Execute Tests
-        run: dotnet test GlassFolders.sln --configuration Release --no-build
+        working-directory: rust
+        run: cargo test --workspace
+
+      - name: Execute Tests (released names and folders)
+        working-directory: rust
+        run: cargo test -p gf-core --features final-identity
+
+      - name: Build Release Executable
+        working-directory: rust
+        run: cargo build --release -p gf-app --features final-identity
 
       - name: Package Installer (Inno Setup)
         shell: powershell
@@ -43,6 +45,21 @@ jobs:
           & $iscc.Source installer/GlassFolders.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
           if (-not (Get-ChildItem artifacts -Filter *.exe)) { throw "No installer was written to artifacts/." }
+
+      # 1.4.0, the last .NET version, needs this to run in the upgrade test.
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Test Installing over 1.4.0
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download v1.4.0 --pattern "*.exe" --dir old
+          $new = (Get-ChildItem artifacts -Filter *.exe).FullName
+          ./installer/Test-Upgrade.ps1 -OldInstaller (Resolve-Path old/GlassFolders-Setup-v1.4.0.exe) -NewInstaller $new
 
       - name: Generate SHA256 Checksums
         shell: powershell

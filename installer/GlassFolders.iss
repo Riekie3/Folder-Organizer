@@ -2,11 +2,15 @@
 ; Targets Windows 10/11 64-bit (Per-User Installation, No Administrator Privileges Required)
 
 #define MyAppName "GlassFolders"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "Rie-Sources"
 #define MyAppURL "https://rie-sources.com/"
 #define MyAppExeName "GlassFolders.exe"
 #define MyAppIcon "..\assets\app.ico"
+; Must hold a build made with --features final-identity; installer\Test-Upgrade.ps1 checks that.
+#ifndef BuildDir
+  #define BuildDir "..\rust\target\release"
+#endif
 
 [Setup]
 AppId={{8F4B891A-2D85-4E7B-9E39-C462C09247E1}
@@ -40,7 +44,18 @@ Name: "startwithwindows"; Description: "&Start GlassFolders when Windows starts 
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
 
 [Files]
-Source: "..\src\GlassFolders.App\bin\Release\net10.0-windows\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BuildDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+
+; Files of the .NET versions (1.4.0 and earlier), which nothing uses any more.
+[InstallDelete]
+Type: files; Name: "{app}\GlassFolders.dll"
+Type: files; Name: "{app}\GlassFolders.pdb"
+Type: files; Name: "{app}\GlassFolders.deps.json"
+Type: files; Name: "{app}\GlassFolders.runtimeconfig.json"
+Type: files; Name: "{app}\GlassFolders.Core.dll"
+Type: files; Name: "{app}\GlassFolders.Core.pdb"
+Type: files; Name: "{app}\GlassFolders.Native.dll"
+Type: files; Name: "{app}\GlassFolders.Native.pdb"
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -131,13 +146,17 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
+  // A running app would keep its exe in use and leave it behind.
+  if CurUninstallStep = usUninstall then
+    CloseRunningGlassFolders();
+
   if CurUninstallStep = usPostUninstall then
   begin
     DataDir := ExpandConstant('{userappdata}\GlassFolders');
     if DirExists(DataDir) then
     begin
-      if MsgBox('Do you also want to remove all custom folders, layouts, and backup settings?' + #13#10 +
-                '(Your actual applications and files will never be touched.)', mbConfirmation, MB_YESNO) = IDYES then
+      if SuppressibleMsgBox('Do you also want to remove all custom folders, layouts, and backup settings?' + #13#10 +
+                '(Your actual applications and files will never be touched.)', mbConfirmation, MB_YESNO, IDNO) = IDYES then
       begin
         DelTree(DataDir, True, True, True);
       end;

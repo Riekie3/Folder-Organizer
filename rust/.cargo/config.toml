@@ -1,0 +1,4 @@
+# Builds the Visual C++ runtime into GlassFolders.exe. A clean Windows does not
+# have VCRUNTIME140.dll, and the installer does not bring it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
