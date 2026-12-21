@@ -15,4 +15,5 @@ pub mod monitors;
 pub mod native_menu;
 pub mod shell;
 pub mod shell_watcher;
+pub mod tray;
 pub mod wic;

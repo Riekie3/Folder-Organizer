@@ -26,6 +26,7 @@ mod recovery;
 mod samples;
 mod settings;
 mod tile;
+mod tray;
 mod wallpaper;
 
 use std::path::{Path, PathBuf};
@@ -75,6 +76,9 @@ use gf_win::shell::icon_grid;
 use gf_win::shell::launch::ShellLauncher;
 use gf_win::shell::shortcut::ShellShortcutResolver;
 use gf_win::shell_watcher::{ShellEvent, ShellWatcher};
+use gf_win::tray::{
+    TrayIcon, WM_TRAY_CALLBACK, cursor_screen_pos, set_foreground as set_tray_foreground,
+};
 use gf_win::wic::max_frame_dimension;
 use icon_cache::{IconCacheService, LoadedItemIcon};
 use monitors::{
@@ -88,9 +92,17 @@ use popup::{FolderPopup, PopupItemAction};
 use recovery::{ExplorerRecoveryDriver, RECOVERY_TIMER_ID, verify_all_surfaces};
 use settings::{SettingsEvent, SettingsModel, SettingsPage, SettingsWindow};
 use tile::{FALLBACK_CELL_HEIGHT_DIP, FALLBACK_CELL_WIDTH_DIP, FolderTile};
+use tray::{
+    TRAY_CMD_ABOUT, TRAY_CMD_EXIT, TRAY_CMD_NEW_FOLDER, TRAY_CMD_RECOVER_NOW, TRAY_CMD_SETTINGS,
+    TRAY_CMD_TOGGLE_HIDE, TRAY_CMD_TOGGLE_PAUSE, build_tray_menu,
+};
 use wallpaper::{BACKDROP_REFRESH_DELAY_MS, BACKDROP_REFRESH_TIMER_ID, WallpaperService};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{WM_APP, WM_TIMER};
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+};
+
+const APP_ICO_BYTES: &[u8] = include_bytes!("../../../../assets/app.ico");
 
 const WM_APP_TILE_CLICKED: u32 = WM_APP + 0x10;
 const WM_APP_POPUP_CLOSE: u32 = WM_APP + 0x11;
@@ -393,13 +405,22 @@ fn run_ui(
         watcher.watch(desktop.progman);
     }
     let mut recovery = ExplorerRecoveryDriver::new(Arc::clone(&log), Some(dispatch_hwnd), None);
+    let mut tray_icon = match TrayIcon::new(dispatch_hwnd, 1, APP_ICO_BYTES) {
+        Ok(icon) => Some(icon),
+        Err(err) => {
+            log.log_warn(&format!("Could not create tray icon: {err}"), None);
+            None
+        }
+    };
+    let mut folders_hidden = false;
+    let mut is_paused = false;
     let mut active_popup: Option<ActivePopup> = None;
     let mut active_settings: Option<SettingsWindow> = None;
     let mut pending_settings_page: Option<SettingsPage> = None;
     let mut last_popup_closed: Option<(usize, Instant)> = None;
 
     log.log_info("Hidden message window created; entering the message loop");
-    let code = run_message_loop_with(dispatch_hwnd, |msg, wparam, _lparam| match msg {
+    let code = run_message_loop_with(dispatch_hwnd, |msg, wparam, lparam| match msg {
         WM_APP_TILE_CLICKED => {
             let index = wparam.0;
             if let Some(open) = active_popup.as_ref() {
@@ -2241,6 +2262,168 @@ fn run_ui(
                 }
             }
         }
+        WM_TRAY_CALLBACK => {
+            let mouse_msg = (lparam.0 as u32) & 0xFFFF;
+            if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+                pending_settings_page = Some(SettingsPage::General);
+                let _ = post_message(dispatch_hwnd, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+            } else if mouse_msg == WM_RBUTTONUP {
+                set_tray_foreground(dispatch_hwnd);
+                let (cx, cy) = cursor_screen_pos();
+                let menu = build_tray_menu(folders_hidden, is_paused);
+                if let Some(cmd) = show_glass_menu(
+                    Some(dispatch_hwnd),
+                    cx,
+                    cy,
+                    &menu,
+                    *appearance_service.colors(),
+                ) {
+                    match cmd {
+                        TRAY_CMD_NEW_FOLDER => {
+                            if let Some(res) = FolderEditorDialog::show(
+                                None,
+                                &appearance_service,
+                                None,
+                                folder_manager.folders().len(),
+                            ) {
+                                let created = folder_manager.create_folder(
+                                    &res.name,
+                                    Some(&res.color_a),
+                                    Some(&res.color_b),
+                                    &res.glyph,
+                                    0,
+                                    0,
+                                );
+                                let _ = folder_manager.set_folder_size(&created.id, res.size);
+                                let _ = folder_manager.set_folder_style(&created.id, res.style);
+                                if let Some(src_str) = res.custom_icon_path.as_deref()
+                                    && !src_str.is_empty()
+                                {
+                                    let src = Path::new(src_str);
+                                    let dir = paths.folder_icons_dir();
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let ext = src
+                                        .extension()
+                                        .and_then(|s| s.to_str())
+                                        .map(|s| format!(".{}", s.to_ascii_lowercase()))
+                                        .unwrap_or_else(|| ".png".to_owned());
+                                    let stamp = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_nanos())
+                                        .unwrap_or(0);
+                                    let dst = dir.join(format!("{}-{stamp}{ext}", created.id));
+                                    if std::fs::copy(src, &dst).is_ok() {
+                                        let _ = folder_manager.set_custom_icon(
+                                            &created.id,
+                                            Some(dst.to_string_lossy().as_ref()),
+                                        );
+                                    }
+                                }
+                                if let Some(updated) =
+                                    folder_manager.get_folder(&created.id).cloned()
+                                {
+                                    add_single_desktop_tile(
+                                        host.as_mut(),
+                                        &updated,
+                                        &settings,
+                                        &mut folder_manager,
+                                        &mut tile_layout,
+                                        &layout_store,
+                                        &monitor_service,
+                                        &mut displacement,
+                                        &mut wallpaper_service,
+                                        &mut tile_surfaces,
+                                        &mut drop_registrations,
+                                        &mut cell_dip,
+                                        dispatch_hwnd,
+                                        TileEventQueues {
+                                            pending_drops: Arc::clone(&pending_drops),
+                                            pending_drag_move: Arc::clone(&pending_drag_move),
+                                            pending_drag_end: Arc::clone(&pending_drag_end),
+                                            pending_context_menu: Arc::clone(&pending_context_menu),
+                                        },
+                                        &log,
+                                    );
+                                    if folders_hidden || is_paused {
+                                        set_all_tiles_visible(&tile_surfaces, false);
+                                    }
+                                }
+                                if let Some(w) = active_settings.as_ref() {
+                                    let list = folder_manager.folders().to_vec();
+                                    w.sync_model(|m| m.folders = list);
+                                }
+                            }
+                        }
+                        TRAY_CMD_TOGGLE_HIDE => {
+                            folders_hidden = !folders_hidden;
+                            if folders_hidden {
+                                if let Some(old) = active_popup.take() {
+                                    set_tile_open(&tile_surfaces, old.tile_index, false);
+                                }
+                                set_all_tiles_visible(&tile_surfaces, false);
+                            } else if !is_paused {
+                                set_all_tiles_visible(&tile_surfaces, true);
+                            }
+                            log.log_info(&format!("Desktop folders hidden={folders_hidden}"));
+                        }
+                        TRAY_CMD_TOGGLE_PAUSE => {
+                            is_paused = !is_paused;
+                            if let Some(icon) = tray_icon.as_mut() {
+                                icon.set_paused(is_paused);
+                            }
+                            recovery.set_paused(is_paused);
+                            if is_paused {
+                                if let Some(old) = active_popup.take() {
+                                    set_tile_open(&tile_surfaces, old.tile_index, false);
+                                }
+                                set_all_tiles_visible(&tile_surfaces, false);
+                            } else if !folders_hidden {
+                                set_all_tiles_visible(&tile_surfaces, true);
+                            }
+                            if let Some(w) = active_settings.as_ref() {
+                                let st = recovery.state();
+                                let msg = recovery.last_event_message().to_owned();
+                                w.sync_model(|m| {
+                                    m.recovery_state = st;
+                                    m.recovery_last_event = msg;
+                                });
+                            }
+                            log.log_info(&format!("GlassFolders paused={is_paused}"));
+                        }
+                        TRAY_CMD_SETTINGS => {
+                            pending_settings_page = Some(SettingsPage::General);
+                            let _ = post_message(
+                                dispatch_hwnd,
+                                WM_APP_OPEN_SETTINGS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        TRAY_CMD_RECOVER_NOW => {
+                            recovery.recover_now();
+                        }
+                        TRAY_CMD_ABOUT => {
+                            pending_settings_page = Some(SettingsPage::About);
+                            let _ = post_message(
+                                dispatch_hwnd,
+                                WM_APP_OPEN_SETTINGS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        TRAY_CMD_EXIT => {
+                            let _ = post_message(
+                                dispatch_hwnd,
+                                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         WM_APP_SHELL_LOST => {
             if let Some(old) = active_popup.take() {
                 set_tile_open(&tile_surfaces, old.tile_index, false);
@@ -2248,6 +2431,9 @@ fn run_ui(
             recovery.notify_shell_lost();
         }
         WM_APP_SHELL_READY => {
+            if let Some(icon) = tray_icon.as_mut() {
+                icon.recreate();
+            }
             recovery.notify_shell_ready();
         }
         WM_APP_SYSTEM_RESUMED => {
@@ -2324,6 +2510,12 @@ fn run_ui(
     kill_timer(dispatch_hwnd, BACKDROP_REFRESH_TIMER_ID);
     monitor_service.dispose();
     recovery.dispose();
+    if let Some(w) = active_settings.take()
+        && let Some(unsaved) = w.flush_pending_save()
+    {
+        let _ = config.save_settings(&unsaved);
+    }
+    drop(tray_icon);
     drop(shell_watcher);
     drop(active_popup);
     drop(drop_registrations);
@@ -2742,6 +2934,18 @@ fn set_tile_open(surfaces: &[DesktopSurface], index: usize, open: bool) {
     if let Some(window) = surfaces.get(index).and_then(DesktopSurface::window) {
         let _ = window.with_handler::<FolderTile, _>(|tile| tile.set_open(open, None));
         window.invalidate();
+    }
+}
+
+fn set_all_tiles_visible(surfaces: &[DesktopSurface], visible: bool) {
+    for surface in surfaces {
+        if let Some(win) = surface.window() {
+            if visible {
+                win.show_no_activate();
+            } else {
+                win.hide();
+            }
+        }
     }
 }
 
