@@ -7,16 +7,17 @@
 use std::path::Path;
 use std::ptr;
 
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Foundation::{E_FAIL, GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode, IWICBitmapFrameEncode, IWICBitmapSource,
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::StructuredStorage::IPropertyBag2;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{Interface, PCWSTR, Result};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
+use windows::core::{Error, Interface, PCWSTR, Result};
 
 /// Decoded image in top-down 32-bit premultiplied BGRA format.
 #[derive(Clone, Debug)]
@@ -189,6 +190,189 @@ pub fn decode_image_bgra_max_width(path: &Path, max_width: u32) -> Result<Decode
     })
 }
 
+/// Decodes an image file (PNG, ICO, JPG, BMP, GIF, TIFF) by selecting its
+/// largest frame by pixel area (`width * height`) and fitting it uniformly
+/// centered inside a `pixel_size x pixel_size` transparent 32-bit premultiplied
+/// BGRA square (matching `IconCacheService.LoadCustomPicture`).
+pub fn decode_largest_frame_fitted_square_pbgra(
+    path: &Path,
+    pixel_size: u32,
+) -> Result<DecodedImage> {
+    if pixel_size == 0 {
+        return Err(Error::from_hresult(E_FAIL));
+    }
+    let factory = create_factory()?;
+    let wide = wide_null(path);
+    // SAFETY: `wide` is null-terminated; loads metadata immediately so the file closes cleanly.
+    let decoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+    }?;
+    // SAFETY: queries frame count on a live WIC decoder.
+    let frame_count = unsafe { decoder.GetFrameCount() }?;
+    if frame_count == 0 {
+        return Err(Error::from_hresult(E_FAIL));
+    }
+
+    let mut best: Option<(IWICBitmapFrameDecode, u32, u32, u64)> = None;
+    for index in 0..frame_count {
+        // SAFETY: `index < frame_count` on a live decoder.
+        let frame = unsafe { decoder.GetFrame(index) }?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        // SAFETY: out pointers live on this stack.
+        unsafe { frame.GetSize(&mut w, &mut h) }?;
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let area = u64::from(w) * u64::from(h);
+        if best.as_ref().is_none_or(|b| area > b.3) {
+            best = Some((frame, w, h, area));
+        }
+    }
+    let (frame, src_w, src_h, _) = best.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+
+    let scale =
+        (f64::from(pixel_size) / f64::from(src_w)).min(f64::from(pixel_size) / f64::from(src_h));
+    let fit_w = (f64::from(src_w) * scale)
+        .round()
+        .clamp(1.0, f64::from(pixel_size)) as u32;
+    let fit_h = (f64::from(src_h) * scale)
+        .round()
+        .clamp(1.0, f64::from(pixel_size)) as u32;
+
+    let source: IWICBitmapSource = if fit_w != src_w || fit_h != src_h {
+        // SAFETY: creates a WIC scaler backed by `frame`.
+        let scaler = unsafe { factory.CreateBitmapScaler() }?;
+        // SAFETY: configures Fant resampling to `(fit_w, fit_h)`.
+        unsafe { scaler.Initialize(&frame, fit_w, fit_h, WICBitmapInterpolationModeFant) }?;
+        scaler.cast()?
+    } else {
+        frame.cast()?
+    };
+
+    // SAFETY: converts any WIC pixel format to 32-bit premultiplied BGRA.
+    let converter = unsafe { factory.CreateFormatConverter() }?;
+    // SAFETY: `source` stays alive while `converter` reads from it.
+    unsafe {
+        converter.Initialize(
+            &source,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+    }
+
+    let fit_stride = fit_w.checked_mul(4).unwrap_or(0);
+    let mut fitted = vec![0u8; (fit_stride as usize).saturating_mul(fit_h as usize)];
+    // SAFETY: `fitted` holds `fit_stride * fit_h` writable bytes.
+    unsafe { converter.CopyPixels(ptr::null(), fit_stride, &mut fitted) }?;
+
+    if fit_w == pixel_size && fit_h == pixel_size {
+        return Ok(DecodedImage {
+            pixels: fitted,
+            width: pixel_size,
+            height: pixel_size,
+        });
+    }
+
+    let dst_stride = (pixel_size as usize) * 4;
+    let mut canvas = vec![0u8; dst_stride * (pixel_size as usize)];
+    let ox = ((pixel_size - fit_w) / 2) as usize;
+    let oy = ((pixel_size - fit_h) / 2) as usize;
+    let row_bytes = (fit_w as usize) * 4;
+    for row in 0..(fit_h as usize) {
+        let src_start = row * row_bytes;
+        let dst_start = (oy + row) * dst_stride + ox * 4;
+        canvas[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&fitted[src_start..src_start + row_bytes]);
+    }
+    Ok(DecodedImage {
+        pixels: canvas,
+        width: pixel_size,
+        height: pixel_size,
+    })
+}
+
+/// Returns the largest pixel dimension (`max(width, height)`) across all frames
+/// in an image file (used to validate custom icon pictures before accepting).
+pub fn max_frame_dimension(path: &Path) -> Result<u32> {
+    let factory = create_factory()?;
+    let wide = wide_null(path);
+    // SAFETY: `wide` is null-terminated; loads metadata immediately.
+    let decoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+    }?;
+    // SAFETY: queries frame count on a live WIC decoder.
+    let frame_count = unsafe { decoder.GetFrameCount() }?;
+    let mut largest = 0u32;
+    for index in 0..frame_count {
+        // SAFETY: `index < frame_count` on a live decoder.
+        let frame = unsafe { decoder.GetFrame(index) }?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        // SAFETY: out pointers live on this stack.
+        unsafe { frame.GetSize(&mut w, &mut h) }?;
+        largest = largest.max(w.max(h));
+    }
+    if largest == 0 {
+        return Err(Error::from_hresult(E_FAIL));
+    }
+    Ok(largest)
+}
+
+/// Converts a Win32 `HICON` into a top-down 32-bit premultiplied BGRA bitmap
+/// via `IWICImagingFactory::CreateBitmapFromHICON`.
+pub fn decode_hicon_pbgra(hicon: HICON) -> Result<DecodedImage> {
+    if hicon.is_invalid() {
+        return Err(Error::from_hresult(E_FAIL));
+    }
+    let factory = create_factory()?;
+    // SAFETY: `hicon` is a valid Win32 icon handle; WIC copies its pixels immediately.
+    let bitmap = unsafe { factory.CreateBitmapFromHICON(hicon) }?;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    // SAFETY: out pointers live on this stack.
+    unsafe { bitmap.GetSize(&mut width, &mut height) }?;
+    if width == 0 || height == 0 {
+        return Err(Error::from_hresult(E_FAIL));
+    }
+    let source: IWICBitmapSource = bitmap.cast()?;
+    // SAFETY: creates a WIC format converter to 32-bit premultiplied BGRA.
+    let converter = unsafe { factory.CreateFormatConverter() }?;
+    // SAFETY: `source` stays alive while `converter` reads from it.
+    unsafe {
+        converter.Initialize(
+            &source,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+    }
+    let stride = width.checked_mul(4).unwrap_or(0);
+    let mut pixels = vec![0u8; (stride as usize).saturating_mul(height as usize)];
+    // SAFETY: `pixels` holds `stride * height` writable bytes.
+    unsafe { converter.CopyPixels(ptr::null(), stride, &mut pixels) }?;
+    Ok(DecodedImage {
+        pixels,
+        width,
+        height,
+    })
+}
+
 /// Encodes a top-down 32-bit premultiplied BGRA buffer to a PNG file at `path`.
 pub fn encode_png_pbgra(path: &Path, pixels: &[u8], width: u32, height: u32) -> Result<()> {
     let factory = create_factory()?;
@@ -300,6 +484,26 @@ mod tests {
 
         let scaled = decode_image_pbgra(&path, Some(8)).expect("decode scaled PNG");
         assert_eq!((scaled.width, scaled.height), (8, 8));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn custom_picture_fits_non_square_image_centered_in_square() {
+        let _com = ComApartment::init_apartment().expect("init STA");
+        // Wide 32 x 16 solid white PNG should fit into 64 x 64 as 64 x 32 centered vertically.
+        let pixels = vec![255u8; 32 * 16 * 4];
+        let path = std::env::temp_dir().join(format!("gf-wic-fit-test-{}.png", std::process::id()));
+        encode_png_pbgra(&path, &pixels, 32, 16).expect("encode wide PNG");
+
+        assert_eq!(max_frame_dimension(&path).expect("max dim"), 32);
+        let fitted = decode_largest_frame_fitted_square_pbgra(&path, 64).expect("fitted square");
+        assert_eq!((fitted.width, fitted.height), (64, 64));
+        // Top margin (row 0) and bottom margin (row 63) are transparent.
+        assert_eq!(fitted.pixels[3], 0);
+        assert_eq!(fitted.pixels[(63 * 64) * 4 + 3], 0);
+        // Middle row (row 32) is opaque white.
+        assert_eq!(fitted.pixels[(32 * 64 + 32) * 4 + 3], 255);
 
         let _ = std::fs::remove_file(&path);
     }

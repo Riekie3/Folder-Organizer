@@ -18,8 +18,11 @@ use gf_core::layout::RectInt;
 use gf_core::model::FolderItem;
 use gf_win::com::ComApartment;
 use gf_win::message_window::post_message;
-use gf_win::shell::image::try_get_icon;
-use gf_win::wic::{decode_image_pbgra, encode_png_pbgra, premultiply_bgra_in_place};
+use gf_win::shell::image::{try_extract_file_icon, try_get_icon};
+use gf_win::wic::{
+    decode_image_pbgra, decode_largest_frame_fitted_square_pbgra, encode_png_pbgra,
+    premultiply_bgra_in_place,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 use crate::popup::PopupItemIcon;
@@ -50,6 +53,12 @@ impl IconCacheService {
         }
     }
 
+    /// Clears the in-memory decoded icon cache (disk PNGs remain intact).
+    #[allow(dead_code)] // Wired to Settings / MemoryTrim in Phase 8.
+    pub fn trim_memory_cache(&mut self) {
+        self.memory_cache.clear();
+    }
+
     /// Returns the cached icon from memory or disk without calling into the
     /// Windows Shell, so it is fast enough for the UI thread.
     pub fn try_get_cached(&mut self, item: &FolderItem, pixel_size: u32) -> Option<PopupItemIcon> {
@@ -57,6 +66,17 @@ impl IconCacheService {
         let memory_key = format!("{key}@{pixel_size}");
         if let Some(cached) = self.memory_cache.get(&memory_key) {
             return Some(cached.clone());
+        }
+
+        // A user-chosen custom picture wins over the Windows icon. If the file
+        // has gone missing or is unreadable, fall through to the Windows icon.
+        if let Some(custom_path) = item.custom_icon_path.as_deref()
+            && !custom_path.is_empty()
+            && Path::new(custom_path).is_file()
+            && let Some(custom) = load_custom_picture(Path::new(custom_path), pixel_size)
+        {
+            self.memory_cache.insert(memory_key, custom.clone());
+            return Some(custom);
         }
 
         IconCacheFiles::adopt_version_130_icon(item, &self.disk_cache_dir);
@@ -152,6 +172,18 @@ pub fn shell_paths(item: &FolderItem) -> Vec<String> {
     paths
 }
 
+/// Loads a user-chosen picture fitted uniformly centered into a square of
+/// `pixel_size x pixel_size`, never marked low resolution (`IconCacheService.LoadCustomPicture`).
+fn load_custom_picture(path: &Path, pixel_size: u32) -> Option<PopupItemIcon> {
+    let decoded = decode_largest_frame_fitted_square_pbgra(path, pixel_size).ok()?;
+    Some(PopupItemIcon {
+        pixels: decoded.pixels,
+        width: decoded.width,
+        height: decoded.height,
+        is_low_res: false,
+    })
+}
+
 fn extract_and_cache(
     item: &FolderItem,
     pixel_size: u32,
@@ -160,6 +192,53 @@ fn extract_and_cache(
     let key = IconCacheFiles::key(item);
     let memory_key = format!("{key}@{pixel_size}");
 
+    if let Some(custom_path) = item.custom_icon_path.as_deref()
+        && !custom_path.is_empty()
+        && Path::new(custom_path).is_file()
+        && let Some(custom) = load_custom_picture(Path::new(custom_path), pixel_size)
+    {
+        return Some(LoadedItemIcon {
+            item_id: item.id.clone(),
+            memory_key,
+            icon: custom,
+        });
+    }
+
+    let extracted = extract_from_shell(item).or_else(|| {
+        try_extract_file_icon(
+            item.icon_location.as_deref(),
+            item.icon_index,
+            &item.target_path,
+        )
+        .map(|img| (img.pixels, img.width, img.height, true))
+    })?;
+
+    let (final_pixels, final_w, final_h, is_low_res) = extracted;
+    let disk_path = IconCacheFiles::path_for(disk_cache_dir, &key, is_low_res);
+    let saved = encode_png_pbgra(&disk_path, &final_pixels, final_w, final_h).is_ok();
+    let icon = if saved && let Ok(decoded) = decode_image_pbgra(&disk_path, Some(pixel_size)) {
+        PopupItemIcon {
+            pixels: decoded.pixels,
+            width: decoded.width,
+            height: decoded.height,
+            is_low_res,
+        }
+    } else {
+        PopupItemIcon {
+            pixels: final_pixels,
+            width: final_w,
+            height: final_h,
+            is_low_res,
+        }
+    };
+    Some(LoadedItemIcon {
+        item_id: item.id.clone(),
+        memory_key,
+        icon,
+    })
+}
+
+fn extract_from_shell(item: &FolderItem) -> Option<(Vec<u8>, u32, u32, bool)> {
     for path in shell_paths(item) {
         let Some(mut raw) = try_get_icon(&path, SOURCE_ICON_SIZE) else {
             continue;
@@ -176,29 +255,7 @@ fn extract_and_cache(
         } else {
             (raw.pixels, raw.width as u32, raw.height as u32)
         };
-
-        let disk_path = IconCacheFiles::path_for(disk_cache_dir, &key, analysis.is_low_resolution);
-        let saved = encode_png_pbgra(&disk_path, &final_pixels, final_w, final_h).is_ok();
-        let icon = if saved && let Ok(decoded) = decode_image_pbgra(&disk_path, Some(pixel_size)) {
-            PopupItemIcon {
-                pixels: decoded.pixels,
-                width: decoded.width,
-                height: decoded.height,
-                is_low_res: analysis.is_low_resolution,
-            }
-        } else {
-            PopupItemIcon {
-                pixels: final_pixels,
-                width: final_w,
-                height: final_h,
-                is_low_res: analysis.is_low_resolution,
-            }
-        };
-        return Some(LoadedItemIcon {
-            item_id: item.id.clone(),
-            memory_key,
-            icon,
-        });
+        return Some((final_pixels, final_w, final_h, analysis.is_low_resolution));
     }
     None
 }
@@ -311,5 +368,55 @@ mod tests {
         assert_eq!(from_disk.is_low_res, loaded.icon.is_low_res);
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn custom_picture_old_cache_cleanup_trim_and_legacy_fallback_work() {
+        let _com = ComApartment::init_apartment().expect("init STA");
+        let root = std::env::temp_dir().join(format!("gf-icon-full-test-{}", std::process::id()));
+        let cache_dir = root.join("IconCache");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // Pre-v2 legacy PNG should be pruned on startup; v2 PNG should be kept.
+        let legacy = cache_dir.join("old-icon.png");
+        let modern = cache_dir.join(format!("{}keep.png", IconCacheFiles::PREFIX));
+        fs::write(&legacy, b"not-used").unwrap();
+        fs::write(&modern, b"keep-me").unwrap();
+
+        let mut service = IconCacheService::new(cache_dir.clone());
+        assert!(!legacy.exists(), "legacy pre-v2 PNG should be pruned");
+        assert!(modern.exists(), "v2 PNG should be kept");
+
+        // Custom non-square picture wins immediately in try_get_cached and is never low-res.
+        let custom_png = root.join("custom.png");
+        let white_rect = vec![255u8; 40 * 20 * 4];
+        encode_png_pbgra(&custom_png, &white_rect, 40, 20).expect("write custom PNG");
+
+        let custom_item = FolderItem {
+            id: "custom-1".to_string(),
+            display_name: "Custom".to_string(),
+            item_type: FolderItemType::File,
+            target_path: r"Z:\missing\sample.txt".to_string(),
+            custom_icon_path: Some(custom_png.to_string_lossy().into_owned()),
+            ..FolderItem::default()
+        };
+        let icon = service
+            .try_get_cached(&custom_item, 64)
+            .expect("custom picture loads directly");
+        assert_eq!((icon.width, icon.height), (64, 64));
+        assert!(!icon.is_low_res);
+
+        // Trim clears memory cache; removing custom file falls back to legacy SHGetFileInfoW icon.
+        service.trim_memory_cache();
+        fs::remove_file(&custom_png).unwrap();
+        assert!(service.try_get_cached(&custom_item, 64).is_none());
+
+        let fallback = extract_and_cache(&custom_item, 64, &cache_dir)
+            .expect("legacy file icon fallback succeeds for missing .txt");
+        assert!(fallback.icon.is_low_res);
+        assert!(fallback.icon.width > 0 && fallback.icon.height > 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

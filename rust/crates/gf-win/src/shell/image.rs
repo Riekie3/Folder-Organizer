@@ -5,16 +5,28 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::Path;
+use std::sync::Mutex;
+
+/// Serialises process-wide shell32 icon extraction (`IShellItemImageFactory`,
+/// `ExtractIconExW`, `SHGetFileInfoW`) so concurrent STA threads cannot race on
+/// Windows Shell's shared icon image list.
+static SHELL_ICON_LOCK: Mutex<()> = Mutex::new(());
 
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, RGBQUAD,
 };
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+    ExtractIconExW, IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SIIGBF_ICONONLY,
 };
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 use windows::core::PCWSTR;
+
+use crate::wic::{DecodedImage, decode_hicon_pbgra};
 
 /// Top-down 32-bit BGRA icon pixels returned by [`try_get_icon`].
 ///
@@ -33,6 +45,7 @@ pub fn try_get_icon(path: &str, size: i32) -> Option<RawShellIcon> {
     if path.is_empty() || size <= 0 {
         return None;
     }
+    let _guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is null-terminated and lives for the call; caller holds COM.
     let factory: IShellItemImageFactory =
@@ -44,6 +57,65 @@ pub fn try_get_icon(path: &str, size: i32) -> Option<RawShellIcon> {
     }
     let _bitmap_guard = BitmapGuard(bitmap);
     read_hbitmap_bgra(bitmap)
+}
+
+/// Legacy file-icon fallback matching `IconCacheService.ExtractFromFileIcon`:
+/// tries `ExtractIconExW(icon_location, icon_index)` when the file exists,
+/// then falls back to `SHGetFileInfoW` (`SHGFI_ICON | SHGFI_LARGEICON`, adding
+/// `SHGFI_USEFILEATTRIBUTES` when `target_path` does not exist on disk).
+pub fn try_extract_file_icon(
+    icon_location: Option<&str>,
+    icon_index: i32,
+    target_path: &str,
+) -> Option<DecodedImage> {
+    let _guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hicon = HICON::default();
+    if let Some(loc) = icon_location
+        && !loc.is_empty()
+        && Path::new(loc).is_file()
+    {
+        let wide: Vec<u16> = loc.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut large = HICON::default();
+        // SAFETY: `wide` is null-terminated; extracts at most one large icon handle.
+        let extracted =
+            unsafe { ExtractIconExW(PCWSTR(wide.as_ptr()), icon_index, Some(&mut large), None, 1) };
+        if extracted > 0 && !large.is_invalid() {
+            hicon = large;
+        }
+    }
+
+    if hicon.is_invalid() {
+        let path = if target_path.is_empty() {
+            "file.txt"
+        } else {
+            target_path
+        };
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut info = SHFILEINFOW::default();
+        let mut flags = SHGFI_ICON | SHGFI_LARGEICON;
+        if !Path::new(path).exists() {
+            flags |= SHGFI_USEFILEATTRIBUTES;
+        }
+        // SAFETY: `wide` is null-terminated and `info` is sized to `size_of::<SHFILEINFOW>()`.
+        let ok = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut info),
+                size_of::<SHFILEINFOW>() as u32,
+                flags,
+            )
+        };
+        if ok != 0 && !info.hIcon.is_invalid() {
+            hicon = info.hIcon;
+        }
+    }
+
+    if hicon.is_invalid() {
+        return None;
+    }
+    let _icon_guard = IconGuard(hicon);
+    decode_hicon_pbgra(hicon).ok()
 }
 
 fn read_hbitmap_bgra(bitmap: HBITMAP) -> Option<RawShellIcon> {
@@ -133,6 +205,14 @@ impl Drop for DcGuard {
     }
 }
 
+struct IconGuard(HICON);
+impl Drop for IconGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `ExtractIconExW` or `SHGetFileInfoW`.
+        let _ = unsafe { DestroyIcon(self.0) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +243,15 @@ mod tests {
         let _com = ComApartment::init_apartment().expect("init STA");
         assert!(try_get_icon("", 256).is_none());
         assert!(try_get_icon(r"Z:\definitely\not\a\real\file.exe", 256).is_none());
+    }
+
+    #[test]
+    fn file_icon_fallback_returns_icon_for_nonexistent_extension() {
+        let _com = ComApartment::init_apartment().expect("init STA");
+        let icon = try_extract_file_icon(None, 0, r"Z:\missing\document.txt")
+            .expect("SHGetFileInfoW with SHGFI_USEFILEATTRIBUTES returns file icon");
+        assert!(icon.width > 0 && icon.height > 0);
+        assert_eq!(icon.pixels.len(), (icon.width * icon.height * 4) as usize);
+        assert!(icon.pixels.iter().any(|&b| b != 0));
     }
 }
