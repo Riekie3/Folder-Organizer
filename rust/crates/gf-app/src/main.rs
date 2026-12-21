@@ -485,6 +485,7 @@ fn run_ui(
         &tile_surfaces,
         monitor_service.primary_monitor().dpi_scale,
     );
+    set_timer(dispatch_hwnd, MEMORY_TRIM_TIMER_ID, MEMORY_TRIM_DELAY_MS);
     if let (Some(watcher), Some(desktop)) = (shell_watcher.as_mut(), host.desktop()) {
         watcher.watch(desktop.progman);
     }

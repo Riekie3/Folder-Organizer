@@ -635,7 +635,7 @@ impl FolderTile {
         let full = Rect::from_xywh(0.0, 0.0, win_w, win_h);
         canvas.with_opacity_layer(self.plate_opacity, full, |c| {
             // 1. PlateHalo: wide soft blue outer halo (#B34DA8FF, Margin="-5", CornerRadius="24", Blur 14).
-            let halo_base = Color::from_hex("#B34DA8FF").unwrap();
+            let halo_base = Color::from_rgba8(0x4D, 0xA8, 0xFF, 0xB3);
             let halo_rect = Rect::new(
                 plate.left - 5.0,
                 plate.top - 5.0,
@@ -662,7 +662,7 @@ impl FolderTile {
             }
 
             // 2. PlateGlow: brighter cyan rim glow (#8FE3FF, Margin="-1.5", CornerRadius="21", Blur 6).
-            let glow_base = Color::from_hex("#8FE3FF").unwrap();
+            let glow_base = Color::from_rgb8(0x8F, 0xE3, 0xFF);
             let glow_rect = Rect::new(
                 plate.left - 1.5,
                 plate.top - 1.5,

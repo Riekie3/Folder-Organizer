@@ -105,6 +105,7 @@ fn build_menu(items: &[NativeMenuItem]) -> Option<HMENU> {
                     if unsafe { AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(wide.as_ptr())) }
                         .is_err()
                     {
+                        // SAFETY: `AppendMenuW` failed so ownership of `sub` was not transferred.
                         let _ = unsafe { DestroyMenu(sub) };
                     }
                 }
