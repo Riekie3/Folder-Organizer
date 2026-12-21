@@ -1,5 +1,7 @@
 # GlassFolders Performance & Stability Report
 
+> These figures are for the .NET app, up to version 1.4.0. For version 2.0.0, see the measurements in [docs/rust/GATE-B.md](rust/GATE-B.md).
+
 _Generated for Phase 8 (`v0.9.0-rc`) on Windows 11 25H2 (build 26200)._
 
 ---

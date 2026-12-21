@@ -3,7 +3,7 @@
 Phone-style app folders on your real Windows 11 desktop, with a Liquid Glass popup.  
 Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 
-> **Status: `v1.4.0`.** Built for Windows 11 (tested on 25H2). 335/335 automated tests pass, Explorer recovery is event-driven, and there are no runtime dependencies beyond .NET 10. See [docs/VISUAL-PARITY-PLAN.md](docs/VISUAL-PARITY-PLAN.md) for how the look was matched to the design target and [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) for what hasn't been tested.
+> **Status: `v2.0.0`.** Rebuilt in Rust. Built for Windows 11 (tested on 25H2). 563 automated tests pass, Explorer recovery is event-driven, and there is nothing else to install. See [docs/VISUAL-PARITY-PLAN.md](docs/VISUAL-PARITY-PLAN.md) for how the look was matched to the design target and [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) for what hasn't been tested.
 
 ![GlassFolders Desktop Experience](docs/screenshots/hero-desktop.png)
 
@@ -11,7 +11,7 @@ Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 
 ## Screenshots
 
-> These are real captures of the running app. `tools/ScreenshotCapture` fills the screen with a neutral wallpaper it draws itself (no personal or third-party picture), opens the real windows on it and reads the pixels back from the screen, so the glass is the real glass. The folders and items are Windows' own programs on a throw-away config. Nothing is drawn to imitate the app, and the taskbar is left out of the first image.
+> These are real captures of the running app, taken with 1.4.0; 2.0.0 looks the same. `tools/ScreenshotCapture` fills the screen with a neutral wallpaper it draws itself (no personal or third-party picture), opens the real windows on it and reads the pixels back from the screen, so the glass is the real glass. The folders and items are Windows' own programs on a throw-away config. Nothing is drawn to imitate the app, and the taskbar is left out of the first image.
 
 | Liquid Glass Folder Popup | Settings Dashboard |
 |:---:|:---:|
@@ -40,7 +40,7 @@ Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 - **Custom Item Icons:** Right-click an item in a folder and choose **Change icon...** to show your own picture instead of the icon Windows gives it, or **Reset icon** to go back. **Recommended: a square PNG, 256 x 256 px, with a transparent background** (128 x 128 px is the smallest that looks good; PNG, ICO, JPG, BMP, GIF and TIFF up to 2 MB are accepted). GlassFolders keeps its own copy, so moving the original does not break the icon, and chosen icons are included in backups. Picking an icon out of an `.exe` or `.dll` is not available yet.
 - **Updates:** GlassFolders checks GitHub once a day for a newer version and, only when you agree, downloads it, verifies its checksum and installs it. This is the one time the app uses the network; you can turn the check off in Settings.
 - **Animation Controls:** Master toggle, Windows reduced-motion (`SPI_GETCLIENTAREAANIMATION`) compliance, speed slider (0.5×–2.0×), and 8 category switches. Folder tiles and the popup both animate.
-- **Ultra-Lightweight & Zero-Polling:** 0.00% idle CPU overhead, no periodic timer wakeups, and automated working set memory trimming (~50–65 MB typical).
+- **Ultra-Lightweight & Zero-Polling:** no processor use when idle, and about 22 MB of private memory with four folders (about 40 MB after opening popups).
 - **System Tray Integration:** Runs quietly in the notification area; no taskbar button.
 
 > **Safety Guarantee:** Removing an item or deleting a folder from GlassFolders **never** deletes the original application or file from your computer.
@@ -49,42 +49,47 @@ Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 
 ## Technical Architecture
 
-- **Runtime:** .NET 10 (LTS) WPF with Per-Monitor-V2 DPI awareness.
+- **App:** one native `GlassFolders.exe` in Rust, drawn with Direct2D and DirectWrite, with Per-Monitor-V2 DPI awareness. It needs no runtime.
 - **Platform:** Windows 11 (22H2, 23H2, 24H2, 25H2+) and Windows 10 64-bit.
 - **Glass:** Each time a popup opens, the area behind it is captured once, blurred and painted into the card. The capture stays in memory until the popup closes and is never saved. There is no continuous screen capture.
 - **Packaging:** Inno Setup per-user installer (`{localappdata}\Programs\GlassFolders`, no administrator privileges required) and standalone portable ZIP distribution. New versions install over the existing copy, close the running app cleanly, and keep your folders and settings; no uninstall is needed first.
 
 ---
 
-## Planned: Rust Rebuild
+## Rebuilt in Rust
 
-A native Rust version is **planned, not started**. The full plan is in [docs/PLAN-RUST-REBUILD.md](docs/PLAN-RUST-REBUILD.md).
+Version 2.0.0 replaces the .NET app with a native one. It looks and works the same.
 
-- **Why:** lower memory use (target under 40 MB private memory, against about 142 MB today), faster start, and one small `GlassFolders.exe` with no .NET runtime to install.
-- **How:** direct Windows APIs with Direct2D drawing. The frosted glass is ported from the current code line by line, so the look stays the same.
-- **Your data carries over:** the Rust version reads and writes the same folders, settings, layout, icon cache and backup files.
-- **Where:** the work happens in a `rust/` folder on the `rust-rebuild` branch. Until the Rust version has been reviewed and approved, the C# app on `main` stays the released product, and the Rust builds use their own names and data folders so they cannot touch an installed copy.
-- **Progress:** tracked in `rust/PROGRESS.md` on that branch, with two review stops: after a small working version (one folder and its popup), and when everything is built.
+| Same PC, four folders | 1.4.0 (.NET) | 2.0.0 (Rust) |
+|---|---:|---:|
+| Private memory, idle | 72 MB | 22 MB |
+| Start until folders appear | 1.4–1.6 s | 0.5–0.7 s |
+| Needs | .NET 10 | nothing |
+
+**To update from 1.4.0**, choose **Update now** in the app or run the new setup over the old version. Your folders, settings, positions, icons and backups are kept.
+
+The .NET source stays in `src/` for reference. Releases are built from `rust/`.
 
 ---
 
 ## Building from Source
 
-Requires Windows 11 and the **.NET 10 SDK**.
+Requires Windows 11, [Rust](https://rustup.rs/) and the Visual Studio C++ build tools.
 
 ```powershell
 # Clone the repository
 git clone https://github.com/Riekie3/Folder-Organizer.git
-cd "Folder-Organizer"
+cd "Folder-Organizer\rust"
 
-# Build solution in Release mode
-dotnet build GlassFolders.sln --configuration Release -warnaserror
+# Run the tests (one of them moves the mouse for a moment)
+cargo test --workspace
 
-# Run the test suite (335 tests)
-dotnet test GlassFolders.sln --configuration Release
+# Build and start a development copy, which keeps its own folders and settings
+cargo build --release -p gf-app
+.\target\release\GlassFolders.exe
 
-# Launch GlassFolders
-.\src\GlassFolders.App\bin\Release\net10.0-windows\GlassFolders.exe
+# Build the released app, which uses your real folders and settings
+cargo build --release -p gf-app --features final-identity
 ```
 
 ---
@@ -96,7 +101,7 @@ dotnet test GlassFolders.sln --configuration Release
 - [Backup & Restore Guide](docs/BACKUP-RESTORE.md) — Portable ZIP schema, zip safety, and path relinking.
 - [Performance & Stability Report](docs/PERFORMANCE.md) — Benchmarks, working set metrics, and idle CPU analysis.
 - [Plan: change an item's icon](docs/PLAN-ITEM-ICONS.md) — How custom item icons were planned and built, the recommended size, and what is left.
-- [Plan: rebuild in Rust](docs/PLAN-RUST-REBUILD.md) — Step-by-step plan for a native Rust version, the data it must stay compatible with, and the review stops.
+- [Rust rebuild](rust/PROGRESS.md) — What was built, how it was compared with 1.4.0, and what differs. The original plan is in [docs/PLAN-RUST-REBUILD.md](docs/PLAN-RUST-REBUILD.md).
 - [Known Issues & Quirks](docs/KNOWN-ISSUES.md) — Windows 11 25H2 desktop behavior and workarounds.
 - [Changelog](CHANGELOG.md) — Complete milestone release history.
 - [Development Log](DEVLOG.md) — Phase-by-phase implementation journal.

@@ -1,5 +1,7 @@
 # GlassFolders — System Architecture
 
+> This describes the .NET app, up to version 1.4.0. Version 2.0.0 is built in Rust with the same behaviour; see [rust/README.md](../rust/README.md) for its parts.
+
 **Version:** 1.0.0  
 **Target Platform:** Windows 11 (22H2 / 23H2 / 24H2 / 25H2+)  
 **Runtime:** .NET 10.0 (C# 14, WPF, Win32 Interop, Zero Third-Party Dependencies)

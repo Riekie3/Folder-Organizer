@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-21
+
+GlassFolders is rebuilt in Rust. It looks and works the same, starts faster, uses less memory and no longer needs .NET.
+
+**Updating from 1.4.0:** choose **Update now** in the app, or run the new setup over the old version. You don't need to uninstall first. Your folders, settings, positions, icons and backups are kept.
+
+### Changed
+- **No .NET needed.** The app is one 2.5 MB `GlassFolders.exe`. Setup removes the program files of the old version.
+- **Less memory.** About 22 MB when idle, against 72 MB for 1.4.0 on the same PC with four folders.
+- **Faster start.** The folders appear in 0.5 to 0.7 seconds, against 1.4 to 1.6.
+- An open popup closes when the display changes, instead of being laid out again.
+
+### Added
+- **Picture...** and **Remove** buttons in the folder editor.
+- A `folders.json` that can't be read is kept as `folders.json.unreadable` before the default folders replace it.
+
+### Fixed
+- **Reset to defaults** stops if its safety backup can't be made.
+- Uninstalling closes GlassFolders first. A silent uninstall no longer waits for an answer, and keeps your folders.
+
+### Known differences
+- **Tab** in a popup reaches the items but not the buttons at the top.
+- Clicks on a popup's shadow go to the window behind it.
+
 ## [1.4.0] - 2026-12-20
 
 ### Added

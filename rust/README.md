@@ -1,8 +1,7 @@
-# GlassFolders — Rust rebuild
+# GlassFolders in Rust
 
-This folder holds the native Rust rebuild described in
-[`docs/PLAN-RUST-REBUILD.md`](../docs/PLAN-RUST-REBUILD.md). The C# app on `main` stays the
-released product until the owner approves the switch.
+This folder holds the released app from version 2.0.0 on. It was rebuilt from the C# app in
+`src/`, following [`docs/PLAN-RUST-REBUILD.md`](../docs/PLAN-RUST-REBUILD.md).
 
 ## Layout
 
@@ -54,8 +53,7 @@ copy or the owner's real data:
 | Tray tooltip | `GlassFolders (Rust dev)` |
 
 The final identity (same names and data folders as the C# app) is behind the
-`final-identity` cargo feature, off by default and only enabled at the owner's Gate B
-cutover.
+`final-identity` cargo feature. It is off by default; the release workflow turns it on.
 
 ## Committed images
 

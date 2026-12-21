@@ -26,6 +26,7 @@ Welcome to **GlassFolders**, a native Windows 11 desktop organizer that brings e
 
 ### Updating
 - From 1.4.0 on, GlassFolders checks GitHub once a day and asks before updating. **Update now** downloads and verifies the installer, installs it and opens GlassFolders again. Check at once with **Settings > About > Check for updates**, or turn the daily check off under **General**.
+- Version 2.0.0 installs over 1.4.0 and earlier in the same way. It no longer needs .NET; if no other program uses .NET 10, you can remove it in Windows' **Installed apps**.
 - Version 1.3.0 and earlier cannot update themselves. Update those by hand:
 - Run the new setup over the installed copy. You do not need to uninstall the old version first.
 - Setup closes the running app cleanly, replaces the program files in place, and keeps your folders, layouts, settings and custom icons. Your **Start with Windows** and desktop shortcut choices are remembered.

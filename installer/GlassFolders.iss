@@ -46,16 +46,13 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 [Files]
 Source: "{#BuildDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
-; Files of the .NET versions (1.4.0 and earlier), which nothing uses any more.
+; Everything the .NET versions (1.4.0 and earlier) put next to the exe. Nothing of the user's lives here:
+; folders, settings and backups are in %APPDATA%\GlassFolders, which Setup never touches.
 [InstallDelete]
-Type: files; Name: "{app}\GlassFolders.dll"
-Type: files; Name: "{app}\GlassFolders.pdb"
-Type: files; Name: "{app}\GlassFolders.deps.json"
-Type: files; Name: "{app}\GlassFolders.runtimeconfig.json"
-Type: files; Name: "{app}\GlassFolders.Core.dll"
-Type: files; Name: "{app}\GlassFolders.Core.pdb"
-Type: files; Name: "{app}\GlassFolders.Native.dll"
-Type: files; Name: "{app}\GlassFolders.Native.pdb"
+Type: files; Name: "{app}\*.dll"
+Type: files; Name: "{app}\*.pdb"
+Type: files; Name: "{app}\*.json"
+Type: filesandordirs; Name: "{app}\runtimes"
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

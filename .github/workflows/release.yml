@@ -70,9 +70,22 @@ jobs:
           }
           Get-Content artifacts/SHA256SUMS.txt
 
+      # Also stops a tag that does not match the version that was built.
+      - name: Write Release Notes
+        shell: powershell
+        run: |
+          $installer = (Get-ChildItem artifacts -Filter *.exe).Name
+          $version = [regex]::Match($installer, 'v(\d+\.\d+\.\d+)').Groups[1].Value
+          if ($env:GITHUB_REF -like 'refs/tags/*' -and $env:GITHUB_REF -ne "refs/tags/v$version") { throw "$env:GITHUB_REF does not match $installer." }
+          $changelog = [IO.File]::ReadAllText("$PWD/CHANGELOG.md").Replace("`r`n", "`n")
+          $notes = [regex]::Match($changelog, "(?s)\n## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=\n## \[|\z)").Groups[1].Value.Trim()
+          if (-not $notes) { throw "CHANGELOG.md has no entry for $version." }
+          [IO.File]::WriteAllText("$PWD/notes.md", $notes)
+          $notes
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create ${{ github.ref_name }} artifacts/* --title "GlassFolders ${{ github.ref_name }}" --generate-notes
+          gh release create ${{ github.ref_name }} artifacts/* --title "GlassFolders ${{ github.ref_name }}" --notes-file notes.md

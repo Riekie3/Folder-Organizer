@@ -23,7 +23,7 @@ Measured on a release build (`cargo build --release -p gf-app`, fat LTO, `codege
 | `GlassFolders.exe` size | 0.25 MB + ~70 MB .NET 10 runtime | < 12 MB, standalone | 0.60 MB | **2.3 MB** (standalone) | **Pass** |
 | Installer size (`GlassFolders-RustPreview-Setup-v0.1.0.exe`) | 2.8 MB | < 8 MB | — | **3.02 MB** (`3,168,421` bytes, Inno Setup 6.7.3) | **Pass** |
 | Clean shutdown via exit event (`Local\GlassFolders.RustDev.Exit`) | — | Clean exit 0 | — | **22 ms**, exit code **0** | **Pass** |
-| Automated tests (`cargo test --workspace`) | 335 xUnit | ~300+ | 450 passing | **562 passing** (0 failures, 0 warnings under `clippy -D warnings`) | **Pass** |
+| Automated tests (`cargo test --workspace`) | 335 xUnit | ~300+ | 450 passing | **563 passing** (0 failures, 0 warnings under `clippy -D warnings`) | **Pass** |
 | `final-identity` feature check (`cargo test -p gf-core --features final-identity`) | — | Clean compile & pass | — | **385 passing** (0 failures) | **Pass** |
 
 ### Side by side with C# v1.4.0 (2026-12-21)
@@ -103,7 +103,7 @@ Sampled at normalized coordinates across each paired PNG (`top-left-gloss` `(12%
 ## 4. Parity Checklist Status
 
 See the full checklist in [rust/PROGRESS.md](../../rust/PROGRESS.md#parity-checklist-section-13-of-the-plan):
-- **Automated `(A)` & Quality items**: All **11** automated/objective items are ticked `[x]` and backed by 562 passing workspace tests (plus 385 `final-identity` tests) and release measurements. The memory item is ticked because its gaps are explained, not because every target is met.
+- **Automated `(A)` & Quality items**: All **11** automated/objective items are ticked `[x]` and backed by 563 passing workspace tests (plus 385 `final-identity` tests) and release measurements. The memory item is ticked because its gaps are explained, not because every target is met.
 - **Visual / Interactive / Hardware / Live-OS items**: Marked `needs-owner-check` (never falsely claimed without human eyes on screen).
 
 ---
@@ -145,9 +145,6 @@ Before approving Gate B cutover, please run the release build (`rust\target\rele
 
 ---
 
-## 8. Cutover Notes (Section 15 — Owner / Separate PR Only)
+## 8. Cutover
 
-*Not performed by the executor.* Once Gate B and the `needs-owner-check` walkthrough above are approved:
-1. Bump workspace version in `rust/Cargo.toml` to `2.0.0`.
-2. Build release with `--features final-identity` (switches mutex, pipe, exit event, Run key, tray tooltip, and `%APPDATA%`/`%LOCALAPPDATA%\GlassFolders` paths to the production names, and enables in-place updater downloads).
-3. Update the production installer (`installer/GlassFolders.iss`) to package `rust/target/release/GlassFolders.exe` while keeping the production `AppId` `{8F4B891A-2D85-4E7B-9E39-C462C09247E1}` and updating `.github/workflows/release.yml` + `CHANGELOG.md`.
+Done for 2.0.0 on 2026-12-21: version 2.0.0, `final-identity` turned on by the release workflow, and the production installer packages this build under its original AppId. The workflow installs it over 1.4.0 and checks the result (`installer/Test-Upgrade.ps1`). The Visual C++ runtime is now built into the exe, which adds about 0.1 MB.

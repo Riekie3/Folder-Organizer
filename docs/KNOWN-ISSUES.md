@@ -2,7 +2,7 @@
 
 ## Desktop integration
 
-- **Undocumented shell structure.** Desktop integration relies on Explorer's `Progman` / `SHELLDLL_DefView` windows, which Microsoft doesn't document and changed in 24H2. All of it is isolated in `GlassFolders.Native/DesktopWindows.cs` and the `IDesktopHost` implementations; `tools/DesktopProbe` shows the tree on any new build.
+- **Undocumented shell structure.** Desktop integration relies on Explorer's `Progman` / `SHELLDLL_DefView` windows, which Microsoft doesn't document and changed in 24H2. All of it is isolated in the `gf-win` crate; `tools/DesktopProbe` shows the tree on any new build.
 - **Brief window during Explorer restart.** Between Explorer dying and the folders being re-owned (~0.75 s), the folder windows have no owner. They may briefly show above other windows during that gap.
 - **Windows doesn't know where the folders are.** New folders go into free cells of the desktop icon grid, but Windows can later put a new desktop icon under a folder, and **Auto arrange icons** can move icons under one. Drag the folder to move it; it snaps to a free cell.
 - **After a scale change Explorer re-flows its icons.** GlassFolders moves its folders with the scale and fits them to the new grid about two seconds later, so for a moment a folder can sit on an icon.
@@ -23,14 +23,13 @@
 
 ## Not tested on a real desktop
 
-Stage 5 and Stage 6 did not cover these, so expect surprises:
+These were not covered, so expect surprises:
 
 - **A second monitor**, including a popup that opens on it.
 - **A popup at the right edge of the screen.** Top-left and bottom-centre were checked; the right edge was hidden by another window.
 - **Other wallpapers.** The folder plate glass was checked on the PC's own wallpaper and on two drawn ones off-screen.
 - **Choose Picture with a real file** and the real Win+M shortcut.
 - **A video playing behind the popup**, which the snapshot freezes.
-- **Memory.** Private memory is about 110 MB after use, flat over 20 opens, against a 60 MB target.
 
 ## Not yet verified (Phase 1)
 
