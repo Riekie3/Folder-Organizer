@@ -84,6 +84,10 @@ impl<V> CaseInsensitiveMap<V> {
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.entries.values().map(|(key, _)| key.as_str())
     }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&str, &mut V) -> bool) {
+        self.entries.retain(|_, (key, value)| keep(key, value));
+    }
 }
 
 impl<V> Default for CaseInsensitiveMap<V> {

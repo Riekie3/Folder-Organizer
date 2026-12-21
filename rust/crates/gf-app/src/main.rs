@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use args::CommandLine;
 use desktop::{DesktopHost, DesktopHostKind, DesktopSurface, create_desktop_host};
 use folder_editor::FolderEditorDialog;
-use gf_core::backup::{BackupService, ImportMode, ImportPlanner};
+use gf_core::backup::{BackupService, ImportMode, ImportPlan, ImportPlanner};
 use gf_core::config::{AppPaths, ConfigurationManager};
 use gf_core::folders::FolderManager;
 use gf_core::icons::ItemIconFiles;
@@ -85,7 +85,7 @@ use gf_win::startup::{
 use gf_win::tray::{
     TrayIcon, WM_TRAY_CALLBACK, cursor_screen_pos, set_foreground as set_tray_foreground,
 };
-use gf_win::wic::max_frame_dimension;
+use gf_win::wic::{decode_image_bytes_pbgra, max_frame_dimension};
 use icon_cache::{IconCacheService, LoadedItemIcon};
 use monitors::{
     MONITOR_DEBOUNCE_TIMER_ID, MonitorService, apply_monitors_changed, register_folder_placement,
@@ -2088,6 +2088,15 @@ fn run_ui(
                         {
                             match ImportPlanner::create_plan(zip_path, &folder_manager) {
                                 Ok(mut plan) => {
+                                    let skipped = validate_import_plan_pictures(&mut plan, &log);
+                                    if skipped > 0 {
+                                        log.log_warn(
+                                            &format!(
+                                                "Skipped {skipped} unreadable picture(s) from backup archive"
+                                            ),
+                                            None,
+                                        );
+                                    }
                                     let created_short = plan
                                         .manifest
                                         .created_at
@@ -3050,6 +3059,38 @@ fn tiles_should_be_visible(folders_hidden: bool, is_paused: bool) -> bool {
     !folders_hidden && !is_paused
 }
 
+/// Validates every folder and item picture payload in `plan` by decoding it
+/// with WIC, stripping any unreadable or empty image entries so corrupt bytes
+/// are never written to disk during restore. Returns the count of dropped entries.
+fn validate_import_plan_pictures(plan: &mut ImportPlan, log: &DiagnosticService) -> usize {
+    let mut dropped = 0usize;
+    plan.folder_pictures
+        .retain(|id, pic| match decode_image_bytes_pbgra(&pic.bytes, None) {
+            Ok(img) if img.width > 0 && img.height > 0 => true,
+            _ => {
+                log.log_warn(
+                    &format!("Backup folder picture for '{id}' failed WIC decode; skipping"),
+                    None,
+                );
+                dropped += 1;
+                false
+            }
+        });
+    plan.item_pictures
+        .retain(|id, pic| match decode_image_bytes_pbgra(&pic.bytes, None) {
+            Ok(img) if img.width > 0 && img.height > 0 => true,
+            _ => {
+                log.log_warn(
+                    &format!("Backup item picture for '{id}' failed WIC decode; skipping"),
+                    None,
+                );
+                dropped += 1;
+                false
+            }
+        });
+    dropped
+}
+
 fn set_all_tiles_visible(surfaces: &[DesktopSurface], visible: bool) {
     for surface in surfaces {
         if let Some(win) = surface.window() {
@@ -3252,5 +3293,59 @@ mod tests {
         assert!(!tiles_should_be_visible(true, false));
         assert!(!tiles_should_be_visible(false, true));
         assert!(!tiles_should_be_visible(true, true));
+    }
+
+    #[test]
+    fn backup_restore_wic_validation_keeps_valid_png_and_strips_corrupt_pictures() {
+        use gf_core::backup::FolderPicture;
+        let _com = ComApartment::init_apartment().unwrap();
+        let root = std::env::temp_dir().join(format!("gf-r91-wic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let log = DiagnosticService::new(root.join("logs"), LocalTimeClock);
+
+        // Encode a valid 4x4 PNG via WIC.
+        let png_path = root.join("valid.png");
+        let pixels = vec![0xFFu8; 4 * 4 * 4];
+        gf_win::wic::encode_png_pbgra(&png_path, &pixels, 4, 4).unwrap();
+        let valid_bytes = std::fs::read(&png_path).unwrap();
+
+        let mut plan = ImportPlan::default();
+        plan.folder_pictures.insert(
+            "good-folder",
+            FolderPicture {
+                bytes: valid_bytes.clone(),
+                extension: ".png".to_owned(),
+            },
+        );
+        plan.folder_pictures.insert(
+            "bad-folder",
+            FolderPicture {
+                bytes: b"not a real png image".to_vec(),
+                extension: ".png".to_owned(),
+            },
+        );
+        plan.item_pictures.insert(
+            "good-item",
+            FolderPicture {
+                bytes: valid_bytes,
+                extension: ".png".to_owned(),
+            },
+        );
+        plan.item_pictures.insert(
+            "bad-item",
+            FolderPicture {
+                bytes: vec![0, 1, 2, 3],
+                extension: ".ico".to_owned(),
+            },
+        );
+
+        let dropped = validate_import_plan_pictures(&mut plan, &log);
+        assert_eq!(dropped, 2);
+        assert!(plan.folder_pictures.contains_key("good-folder"));
+        assert!(!plan.folder_pictures.contains_key("bad-folder"));
+        assert!(plan.item_pictures.contains_key("good-item"));
+        assert!(!plan.item_pictures.contains_key("bad-item"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
