@@ -9,6 +9,18 @@ Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 
 ---
 
+## Install
+
+1. Download `GlassFolders-Setup-v<version>.exe` from the [latest release](https://github.com/Riekie3/Folder-Organizer/releases/latest).
+2. Run it. It installs for your account only and needs no administrator rights or other software.
+3. Tick **Start GlassFolders when Windows starts** if you want it to run after sign-in.
+
+**Updating:** GlassFolders checks GitHub once a day and asks before updating. You can also run **Settings > About > Check for updates**, or run the new setup over the old one. Your folders, settings and icons are kept, and 2.0 installs over 1.4.0 and earlier.
+
+**Portable use:** put an empty file named `portable.flag` next to `GlassFolders.exe`. It then keeps all its data in a `data` folder beside it.
+
+---
+
 ## Screenshots
 
 > These are pictures of version 2.0.1 made by the app itself: `GlassFolders.exe --render-samples <folder>` draws each window with the app's own code, over a neutral wallpaper it draws itself (no personal or third-party picture). They are not captures of a live screen. The folders and items are Windows' own programs on a throw-away config. The captures taken from 1.4.0 are in `docs/screenshots/dotnet-1.4.0/`.
@@ -57,15 +69,15 @@ Created & maintained by **[Rie-Sources](https://rie-sources.com/)**.
 - **App:** one native `GlassFolders.exe` in Rust, drawn with Direct2D and DirectWrite, with Per-Monitor-V2 DPI awareness. It needs no runtime.
 - **Platform:** Windows 11 (22H2, 23H2, 24H2, 25H2+) and Windows 10 64-bit.
 - **Glass:** Each time a popup opens, the area behind it is captured once, blurred and painted into the card. The capture stays in memory until the popup closes and is never saved. There is no continuous screen capture.
-- **Packaging:** Inno Setup per-user installer (`{localappdata}\Programs\GlassFolders`, no administrator privileges required) and standalone portable ZIP distribution. New versions install over the existing copy, close the running app cleanly, and keep your folders and settings; no uninstall is needed first.
+- **Packaging:** Inno Setup per-user installer (`{localappdata}\Programs\GlassFolders`, no administrator privileges required), or a portable copy with a `portable.flag` file. New versions install over the existing copy, close the running app cleanly, remove the files of older versions, and keep your folders and settings; no uninstall is needed first.
 
 ---
 
 ## Rebuilt in Rust
 
-Version 2.0.0 replaces the .NET app with a native one. It looks and works the same.
+Version 2.0 replaces the .NET app with a native one. It looks and works the same.
 
-| Same PC, four folders | 1.4.0 (.NET) | 2.0.0 (Rust) |
+| Same PC, four folders | 1.4.0 (.NET) | 2.0 (Rust) |
 |---|---:|---:|
 | Private memory, idle | 72 MB | 22 MB |
 | Start until folders appear | 1.4–1.6 s | 0.5–0.7 s |
@@ -105,7 +117,7 @@ cargo build --release -p gf-app --features final-identity
 ## Documentation
 
 - [User Guide](docs/USER-GUIDE.md) — Shortcut management, appearance customization, and settings.
-- [Architecture Documentation](docs/ARCHITECTURE.md) — Window hierarchy, Progman ownership, and DWM composition details.
+- [Architecture Documentation](docs/ARCHITECTURE.md) — Window hierarchy, Progman ownership, and DWM composition details (written for the .NET app; the Rust parts are in [rust/README.md](rust/README.md)).
 - [Backup & Restore Guide](docs/BACKUP-RESTORE.md) — Portable ZIP schema, zip safety, and path relinking.
 - [Performance Report](docs/PERFORMANCE.md) — 2.0.0 against 1.4.0: start time, memory, handles, popup speed and idle use. The 1.4.0 report is [here](docs/PERFORMANCE-DOTNET-1.4.0.md).
 - [Plan: change an item's icon](docs/PLAN-ITEM-ICONS.md) — How custom item icons were planned and built, the recommended size, and what is left.
