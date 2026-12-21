@@ -832,6 +832,65 @@ impl<'a> Canvas<'a> {
         unsafe { ManuallyDrop::drop(&mut params.geometricMask) };
     }
 
+    /// Renders `draw` into an isolated Direct2D layer with overall `opacity`
+    /// (`0.0..=1.0`), matching WPF's element `Opacity` on a composite subtree.
+    pub fn with_opacity_layer(
+        &mut self,
+        opacity: f32,
+        bounds: Rect,
+        draw: impl FnOnce(&mut Canvas<'_>),
+    ) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return;
+        }
+        if opacity >= 0.999 {
+            draw(self);
+            return;
+        }
+        // SAFETY: creates a layer sized automatically to the render target.
+        let Ok(layer) = (unsafe { self.target.CreateLayer(None) }) else {
+            return;
+        };
+        let params = D2D1_LAYER_PARAMETERS {
+            contentBounds: bounds.to_d2d(),
+            geometricMask: ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Transform2D::IDENTITY.to_d2d(),
+            opacity,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        // SAFETY: pushes a balanced layer paired with PopLayer below.
+        unsafe { self.target.PushLayer(&params, &layer) };
+        draw(self);
+        // SAFETY: balances PushLayer above.
+        unsafe { self.target.PopLayer() };
+    }
+
+    /// Draws the outline of a rounded rectangle using any [`Brush`] (solid or
+    /// linear gradient).
+    pub fn draw_rounded_rect_brush(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        brush: &Brush<'_>,
+        stroke_width: f32,
+    ) {
+        if stroke_width <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let Ok(d2d_brush) = self.create_brush(brush) else {
+            return;
+        };
+        let rounded = rounded_rect(rect, radius);
+        // SAFETY: `rounded` lives for the call and `d2d_brush` is live on `self.target`.
+        unsafe {
+            self.target
+                .DrawRoundedRectangle(&rounded, &d2d_brush, stroke_width, None);
+        }
+    }
+
     /// Draws the outline of a rounded rectangle with the given stroke width.
     pub fn draw_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color, stroke_width: f32) {
         if color.a <= 0.0 || stroke_width <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {

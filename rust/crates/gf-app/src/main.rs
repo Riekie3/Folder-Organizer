@@ -25,6 +25,7 @@ mod samples;
 mod tile;
 mod wallpaper;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,16 +33,20 @@ use std::time::{Duration, Instant};
 use args::CommandLine;
 use desktop::{DesktopHost, DesktopSurface, ProgmanOwnedHost};
 use gf_core::config::{AppPaths, ConfigurationManager};
+use gf_core::folders::FolderManager;
 use gf_core::layout::{DesktopGrid, FolderTileMetrics, MonitorDisplacementManager, RectInt};
 use gf_core::log::DiagnosticService;
-use gf_core::model::{AppSettings, AppTheme, FolderDef, FolderSize, GlassAppearance};
+use gf_core::model::{
+    AppSettings, AppTheme, FolderDef, FolderItem, FolderItemType, FolderSize, GlassAppearance,
+};
 use gf_core::popup::PopupGrid;
 use gf_ui::appearance::AppearanceService;
 use gf_ui::glass::window::{GlassWindow, GlassWindowOptions};
 use gf_ui::window::LayeredWindow;
 use gf_win::clock::LocalTimeClock;
-use gf_win::com::ComApartment;
+use gf_win::com::{ComApartment, OleApartment};
 use gf_win::desktop::primary_work_area;
+use gf_win::drop_target::{FileDropEvent, FileDropRegistration, register_file_drop};
 use gf_win::message_window::{
     ConsoleCloseHandler, MessageWindow, kill_timer, post_message, run_message_loop_with, set_timer,
 };
@@ -69,6 +74,11 @@ const WM_APP_SHELL_READY: u32 = WM_APP + 0x16;
 const WM_APP_SYSTEM_RESUMED: u32 = WM_APP + 0x17;
 const WM_APP_DISPLAY_CHANGED: u32 = WM_APP + 0x18;
 const WM_APP_SETTING_CHANGED: u32 = WM_APP + 0x19;
+const WM_APP_TILE_DROP_ENTER: u32 = WM_APP + 0x1A;
+const WM_APP_TILE_DROP_LEAVE: u32 = WM_APP + 0x1B;
+const WM_APP_TILE_FILES_DROPPED: u32 = WM_APP + 0x1C;
+
+type PendingDrops = Arc<Mutex<Vec<(usize, Vec<PathBuf>)>>>;
 
 fn main() -> ExitCode {
     ExitCode::from(run())
@@ -204,11 +214,11 @@ fn run_gallery() -> Result<u8, String> {
     Ok(u8::try_from(code).unwrap_or(1))
 }
 
-/// Creates the apartment, hidden window, console handler and desktop folder
+/// Creates the OLE apartment, hidden window, console handler and desktop folder
 /// tiles, then runs the message loop until `WM_QUIT`.
 fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
-    let apartment = ComApartment::init_apartment()
-        .map_err(|error| format!("COM apartment initialisation failed: {error}"))?;
+    let apartment = OleApartment::init()
+        .map_err(|error| format!("OLE apartment initialisation failed: {error}"))?;
     let window = MessageWindow::create()
         .map_err(|error| format!("Could not create the hidden message window: {error}"))?;
     let console_handler = match ConsoleCloseHandler::install(window.hwnd()) {
@@ -222,13 +232,16 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
         }
     };
 
-    let config = ConfigurationManager::new(Some(paths.base_app_data_dir()));
+    let config = Arc::new(ConfigurationManager::new(Some(paths.base_app_data_dir())));
+    let mut folder_manager = FolderManager::new(Arc::clone(&config));
+    folder_manager.set_item_icons_directory(paths.item_icons_dir());
     let settings = config.load_settings();
-    let folders = select_visible_folders(&config);
+    let folders = select_visible_folders(&folder_manager);
     let grid = PopupGrid::from_settings(&settings);
     let appearance = GlassAppearance::from_settings(&settings);
     let mut icon_cache = IconCacheService::new(paths.icon_cache_dir().to_path_buf());
     let pending_icons: Arc<Mutex<Vec<LoadedItemIcon>>> = Arc::new(Mutex::new(Vec::new()));
+    let pending_drops: PendingDrops = Arc::new(Mutex::new(Vec::new()));
 
     let dispatch_hwnd = window.hwnd();
     let watch_hwnd = dispatch_hwnd;
@@ -253,12 +266,14 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
     let mut displacement = MonitorDisplacementManager::new();
     let mut wallpaper_service = WallpaperService::new(Arc::clone(&log));
     let mut host = ProgmanOwnedHost::new();
-    let mut tile_surfaces = create_prototype_tiles(
+    let (mut tile_surfaces, drop_registrations) = create_prototype_tiles(
         &mut host,
         &folders,
+        &settings,
         &monitor_service,
         &mut displacement,
         dispatch_hwnd,
+        Arc::clone(&pending_drops),
         &log,
     );
     refresh_all_tile_backdrops(
@@ -270,15 +285,16 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
         watcher.watch(desktop.progman);
     }
     let mut recovery = ExplorerRecoveryDriver::new(Arc::clone(&log), Some(dispatch_hwnd), None);
-    let mut active_popup: Option<LayeredWindow> = None;
+    let mut active_popup: Option<(usize, LayeredWindow)> = None;
     let mut last_popup_closed: Option<(usize, Instant)> = None;
 
     log.log_info("Hidden message window created; entering the message loop");
     let code = run_message_loop_with(dispatch_hwnd, |msg, wparam, _lparam| match msg {
         WM_APP_TILE_CLICKED => {
             let index = wparam.0;
-            if active_popup.take().is_some() {
-                last_popup_closed = Some((index, Instant::now()));
+            if let Some((open_idx, _)) = active_popup.take() {
+                set_tile_open(&tile_surfaces, open_idx, false);
+                last_popup_closed = Some((open_idx, Instant::now()));
                 return;
             }
             if last_popup_closed.is_some_and(|(last_idx, closed)| {
@@ -286,8 +302,14 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
             }) {
                 return;
             }
-            let (Some(folder), Some(surface)) = (folders.get(index), tile_surfaces.get(index))
-            else {
+            let Some(surface) = tile_surfaces.get(index) else {
+                return;
+            };
+            let folder = folder_manager
+                .get_folder(surface.id())
+                .cloned()
+                .or_else(|| folders.get(index).cloned());
+            let Some(folder) = folder else {
                 return;
             };
             let rect = surface.screen_rect();
@@ -311,6 +333,7 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
                 },
             ) {
                 Ok(popup_window) => {
+                    set_tile_open(&tile_surfaces, index, true);
                     let dpi_scale = f64::from(popup_window.dpi().max(96)) / 96.0;
                     let icon_px = (appearance.icon_size * dpi_scale).round().max(16.0) as u32;
                     let mut missing = Vec::new();
@@ -338,7 +361,7 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
                         );
                     }
                     log.log_info(&format!("Opened prototype popup for '{}'", folder.name));
-                    active_popup = Some(popup_window);
+                    active_popup = Some((index, popup_window));
                 }
                 Err(error) => {
                     log.log_error(
@@ -358,22 +381,63 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
             }
             for loaded in batch {
                 icon_cache.remember(loaded.memory_key, loaded.icon.clone());
-                if let Some(popup_window) = active_popup.as_ref() {
+                if let Some((_, popup_window)) = active_popup.as_ref() {
                     let _ = popup_window.with_handler::<FolderPopup, _>(|p| {
                         p.set_item_icon(loaded.item_id, loaded.icon);
                     });
                 }
             }
-            if let Some(popup_window) = active_popup.as_ref() {
+            if let Some((_, popup_window)) = active_popup.as_ref() {
                 popup_window.invalidate();
             }
         }
-        WM_APP_POPUP_CLOSE if active_popup.take().is_some() => {
-            last_popup_closed = Some((wparam.0, Instant::now()));
-            log.log_info("Closed prototype popup");
+        WM_APP_POPUP_CLOSE => {
+            if let Some((open_idx, _)) = active_popup.take() {
+                set_tile_open(&tile_surfaces, open_idx, false);
+                last_popup_closed = Some((wparam.0, Instant::now()));
+                log.log_info("Closed prototype popup");
+            }
+        }
+        WM_APP_TILE_DROP_ENTER => {
+            set_tile_drag_over(&tile_surfaces, wparam.0, true);
+        }
+        WM_APP_TILE_DROP_LEAVE => {
+            set_tile_drag_over(&tile_surfaces, wparam.0, false);
+        }
+        WM_APP_TILE_FILES_DROPPED => {
+            let drops: Vec<(usize, Vec<PathBuf>)> = pending_drops
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            for (index, paths) in drops {
+                let Some(surface) = tile_surfaces.get(index) else {
+                    continue;
+                };
+                let folder_id = surface.id().to_owned();
+                let count = paths.len();
+                for path in paths {
+                    let item = folder_item_from_path(&path);
+                    let _ = folder_manager.add_item(&folder_id, item);
+                }
+                if let Some(updated) = folder_manager.get_folder(&folder_id) {
+                    if let Some(win) = surface.window() {
+                        let _ = win.with_handler::<FolderTile, _>(|tile| {
+                            let m = tile.metrics();
+                            tile.apply(updated, m, settings.show_item_count);
+                        });
+                        win.invalidate();
+                    }
+                    log.log_info(&format!(
+                        "Dropped {count} files into folder '{}'",
+                        updated.name
+                    ));
+                }
+            }
         }
         WM_APP_SHELL_LOST => {
-            active_popup = None;
+            if let Some((open_idx, _)) = active_popup.take() {
+                set_tile_open(&tile_surfaces, open_idx, false);
+            }
             recovery.notify_shell_lost();
         }
         WM_APP_SHELL_READY => {
@@ -432,6 +496,7 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
     recovery.dispose();
     drop(shell_watcher);
     drop(active_popup);
+    drop(drop_registrations);
     for surface in &mut tile_surfaces {
         surface.dispose();
     }
@@ -444,21 +509,25 @@ fn run_ui(paths: &AppPaths, log: Arc<DiagnosticService>) -> Result<u8, String> {
 }
 
 /// Hosts all visible folders (the default four on a fresh dev data dir) on the
-/// desktop layer when Explorer is running.
+/// desktop layer when Explorer is running and registers OLE `IDropTarget` on
+/// each tile surface.
+#[allow(clippy::too_many_arguments)]
 fn create_prototype_tiles(
     host: &mut ProgmanOwnedHost,
     folders: &[FolderDef],
+    settings: &AppSettings,
     monitor_service: &MonitorService,
     displacement: &mut MonitorDisplacementManager,
     dispatch_hwnd: HWND,
+    pending_drops: PendingDrops,
     log: &DiagnosticService,
-) -> Vec<DesktopSurface> {
+) -> (Vec<DesktopSurface>, Vec<FileDropRegistration>) {
     if !host.refresh_desktop() {
         log.log_warn(
             "Desktop shell is not available; running without prototype folder tiles",
             None,
         );
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let primary = monitor_service.primary_monitor();
@@ -477,14 +546,18 @@ fn create_prototype_tiles(
     let (cell_width_dip, cell_height_dip, _grid, _icon_cells) =
         read_desktop_grid(work_area, scale, log);
     let mut surfaces = Vec::with_capacity(folders.len());
+    let mut drop_regs = Vec::with_capacity(folders.len());
     let mut default_y = work_area.top + 120;
 
     for (index, folder) in folders.iter().enumerate() {
         let metrics =
             FolderTileMetrics::for_folder_size(folder.size, cell_width_dip, cell_height_dip);
-        let tile = FolderTile::new(folder, metrics).with_on_click(move || {
-            let _ = post_message(dispatch_hwnd, WM_APP_TILE_CLICKED, WPARAM(index), LPARAM(0));
-        });
+        let tile = FolderTile::new(folder, metrics)
+            .with_show_item_count(settings.show_item_count)
+            .with_animations(settings.animation.clone())
+            .with_on_click(move || {
+                let _ = post_message(dispatch_hwnd, WM_APP_TILE_CLICKED, WPARAM(index), LPARAM(0));
+            });
         let size_dips = tile.window_size_dips();
         let tile_w = (f64::from(size_dips.0) * scale).round() as i32;
         let tile_h = (f64::from(size_dips.1) * scale).round() as i32;
@@ -503,6 +576,51 @@ fn create_prototype_tiles(
 
         match host.create_surface(&folder.id, Box::new(tile), x, y, size_dips) {
             Ok(surface) => {
+                if let Some(hwnd) = surface.hwnd() {
+                    let drop_hwnd_raw = dispatch_hwnd.0 as usize;
+                    let drop_queue = Arc::clone(&pending_drops);
+                    match register_file_drop(hwnd, move |event| {
+                        let target_hwnd = HWND(drop_hwnd_raw as *mut core::ffi::c_void);
+                        match event {
+                            FileDropEvent::DragEnter => {
+                                let _ = post_message(
+                                    target_hwnd,
+                                    WM_APP_TILE_DROP_ENTER,
+                                    WPARAM(index),
+                                    LPARAM(0),
+                                );
+                            }
+                            FileDropEvent::DragLeave => {
+                                let _ = post_message(
+                                    target_hwnd,
+                                    WM_APP_TILE_DROP_LEAVE,
+                                    WPARAM(index),
+                                    LPARAM(0),
+                                );
+                            }
+                            FileDropEvent::DropFiles(paths) => {
+                                if let Ok(mut guard) = drop_queue.lock() {
+                                    guard.push((index, paths));
+                                }
+                                let _ = post_message(
+                                    target_hwnd,
+                                    WM_APP_TILE_FILES_DROPPED,
+                                    WPARAM(index),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }) {
+                        Ok(reg) => drop_regs.push(reg),
+                        Err(error) => log.log_warn(
+                            &format!(
+                                "Could not register file drop for '{}': {error}",
+                                folder.name
+                            ),
+                            None,
+                        ),
+                    }
+                }
                 log.log_info(&format!(
                     "Created prototype folder tile '{}' (id={}, host={}, pos=({}, {}))",
                     folder.name,
@@ -522,7 +640,61 @@ fn create_prototype_tiles(
             }
         }
     }
-    surfaces
+    (surfaces, drop_regs)
+}
+
+fn set_tile_open(surfaces: &[DesktopSurface], index: usize, open: bool) {
+    if let Some(window) = surfaces.get(index).and_then(DesktopSurface::window) {
+        let _ = window.with_handler::<FolderTile, _>(|tile| tile.set_open(open, None));
+        window.invalidate();
+    }
+}
+
+fn set_tile_drag_over(surfaces: &[DesktopSurface], index: usize, drag_over: bool) {
+    if let Some(window) = surfaces.get(index).and_then(DesktopSurface::window) {
+        let _ = window.with_handler::<FolderTile, _>(|tile| tile.set_drag_over(drag_over, None));
+        window.invalidate();
+    }
+}
+
+/// Basic path-to-`FolderItem` conversion used for tile drops until R6.1's full
+/// `ShellShortcutResolver` lands.
+pub(crate) fn folder_item_from_path(path: &Path) -> FolderItem {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let is_dir = path.is_dir();
+    let display_name = if is_dir {
+        path.file_name()
+    } else {
+        path.file_stem().or_else(|| path.file_name())
+    }
+    .map(|s| s.to_string_lossy().into_owned())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let path_str = path.to_string_lossy().into_owned();
+
+    let (item_type, shortcut_path) = if is_dir {
+        (FolderItemType::Folder, None)
+    } else if ext == "lnk" {
+        (FolderItemType::Shortcut, Some(path_str.clone()))
+    } else if ext == "url" {
+        (FolderItemType::Url, Some(path_str.clone()))
+    } else if matches!(ext.as_str(), "exe" | "bat" | "cmd" | "com" | "msc") {
+        (FolderItemType::Executable, None)
+    } else {
+        (FolderItemType::File, None)
+    };
+
+    FolderItem {
+        item_type,
+        display_name,
+        target_path: path_str,
+        shortcut_path,
+        ..Default::default()
+    }
 }
 
 fn schedule_backdrop_refresh(hwnd: HWND) {
@@ -616,12 +788,12 @@ fn read_desktop_grid(
     (cell_width_dip, cell_height_dip, grid, icon_cells)
 }
 
-fn select_visible_folders(config: &ConfigurationManager) -> Vec<FolderDef> {
-    let loaded = config.load_folders();
-    let visible: Vec<FolderDef> = loaded
-        .folders
-        .into_iter()
+fn select_visible_folders(manager: &FolderManager) -> Vec<FolderDef> {
+    let visible: Vec<FolderDef> = manager
+        .folders()
+        .iter()
         .filter(|f| f.is_visible)
+        .cloned()
         .collect();
     if !visible.is_empty() {
         return visible;
