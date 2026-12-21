@@ -138,9 +138,10 @@ impl SingleInstanceGuard {
             .name("gf-exit-watch".to_owned())
             .spawn(move || {
                 let handles = [exit_h.as_handle(), stop_h_exit.as_handle()];
+                // Keeps listening after the first signal, so a second one also counts.
                 // SAFETY: both handles remain open until `Drop` joins this thread.
-                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                if wait == WAIT_OBJECT_0 {
+                while unsafe { WaitForMultipleObjects(&handles, false, INFINITE) } == WAIT_OBJECT_0
+                {
                     on_exit();
                 }
             })
@@ -424,17 +425,19 @@ mod tests {
             .expect("primary must receive SHOW_SETTINGS");
         assert_eq!(received, CMD_SHOW_SETTINGS);
 
-        // Signalling the exit event wakes the exit-watch thread.
-        assert!(signal_exit(&exit_event_name));
-        let mut observed = false;
-        for _ in 0..40 {
-            if exit_fired.load(Ordering::SeqCst) {
-                observed = true;
-                break;
+        // Every signal wakes the exit-watch thread, not only the first one.
+        for _ in 0..2 {
+            assert!(signal_exit(&exit_event_name));
+            let mut observed = false;
+            for _ in 0..40 {
+                if exit_fired.swap(false, Ordering::SeqCst) {
+                    observed = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
             }
-            thread::sleep(Duration::from_millis(25));
+            assert!(observed, "exit callback must fire when exit event is set");
         }
-        assert!(observed, "exit callback must fire when exit event is set");
 
         // Dropping releases the mutex so a fresh instance can acquire it again.
         drop(guard);

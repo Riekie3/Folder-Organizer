@@ -222,8 +222,14 @@ pub fn repair_startup_path() -> Option<String> {
 }
 
 /// Waits up to `timeout` until Windows Explorer's shell window and `Progman`
-/// exist, then sleeps `extra_delay_seconds` (`StartupService.WaitForShellReadyAsync`).
-pub fn wait_for_shell_ready(timeout: Duration, extra_delay_seconds: u32) -> bool {
+/// exist, then waits `extra_delay_seconds` (`StartupService.WaitForShellReadyAsync`).
+/// Returns `false` early once `cancelled` says the app was asked to exit.
+pub fn wait_for_shell_ready(
+    timeout: Duration,
+    extra_delay_seconds: u32,
+    cancelled: impl Fn() -> bool,
+) -> bool {
+    const POLL: Duration = Duration::from_millis(250);
     let progman_w = wide_null("Progman");
     let deadline = Instant::now() + timeout;
     loop {
@@ -233,14 +239,20 @@ pub fn wait_for_shell_ready(timeout: Duration, extra_delay_seconds: u32) -> bool
         let progman = unsafe { FindWindowW(PCWSTR(progman_w.as_ptr()), PCWSTR::null()) };
         if !shell.is_invalid() && progman.is_ok_and(|h| !h.is_invalid()) {
             if extra_delay_seconds > 0 {
-                thread::sleep(Duration::from_secs(u64::from(extra_delay_seconds)));
+                let ready_at = Instant::now() + Duration::from_secs(u64::from(extra_delay_seconds));
+                while let Some(left) = ready_at.checked_duration_since(Instant::now()) {
+                    if cancelled() {
+                        return false;
+                    }
+                    thread::sleep(left.min(POLL));
+                }
             }
             return true;
         }
-        if Instant::now() >= deadline {
+        if cancelled() || Instant::now() >= deadline {
             return false;
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(POLL);
     }
 }
 
@@ -365,7 +377,14 @@ mod tests {
     fn wait_for_shell_ready_detects_running_shell_without_delay() {
         // On a normal Windows desktop session Explorer is running; if headless CI has no
         // Explorer, timeout is 100 ms so this never hangs.
-        let _ = wait_for_shell_ready(Duration::from_millis(100), 0);
+        let _ = wait_for_shell_ready(Duration::from_millis(100), 0, || false);
+    }
+
+    #[test]
+    fn wait_for_shell_ready_stops_when_the_app_is_asked_to_exit() {
+        let start = Instant::now();
+        assert!(!wait_for_shell_ready(Duration::from_secs(30), 30, || true));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

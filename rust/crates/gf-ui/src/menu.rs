@@ -14,8 +14,8 @@ use gf_core::layout::RectInt;
 use gf_win::desktop::monitor_for_rect;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DispatchMessageW, GetMessageW, MSG, PostQuitMessage, TranslateMessage, WA_INACTIVE,
+    WM_ACTIVATE, WM_CANCELMODE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::geometry::{PathData, icons};
@@ -708,6 +708,10 @@ pub fn show_glass_menu(
         // SAFETY: standard modal Win32 message loop for the open menu windows.
         let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if got.0 <= 0 {
+            if got.0 == 0 {
+                // SAFETY: reposts WM_QUIT so the outer app loop also ends.
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+            }
             break;
         }
         // SAFETY: translates key events and dispatches to the menu's window procs.

@@ -5,6 +5,8 @@
 //! ends the loop with exit code 0. A console Ctrl+C or Ctrl+Break asks the
 //! same window to close so the process exits the same clean way.
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -14,9 +16,9 @@ use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsole
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HCURSOR, HICON,
-    KillTimer, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetTimer, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
+    IsWindow, KillTimer, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetTimer, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_NULL, WM_TIMER, WM_USER, WNDCLASS_STYLES, WNDCLASSEXW,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -100,20 +102,75 @@ impl Drop for MessageWindow {
     }
 }
 
+thread_local! {
+    /// The window whose app messages [`run_message_loop_with`] routes (null when none).
+    static ROUTED_TARGET: Cell<*mut core::ffi::c_void> = const { Cell::new(std::ptr::null_mut()) };
+    /// App messages and timers that a nested message loop delivered to the
+    /// window procedure, in arrival order.
+    static DEFERRED: RefCell<VecDeque<(u32, WPARAM, LPARAM)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+/// Whether `msg` is handled by the `on_app_message` callback of
+/// [`run_message_loop_with`] instead of a window procedure.
+fn is_app_message(msg: u32) -> bool {
+    // WM_USER and up are this window's own messages too: the tray icon uses one.
+    (WM_USER..=0xBFFF).contains(&msg) || msg == WM_TIMER
+}
+
+/// Keeps an app message that reached the window procedure, so
+/// [`run_message_loop_with`] handles it: one dispatched by a nested loop (a
+/// menu, a dialog, a Windows file picker) once that loop ends, and one sent
+/// instead of posted (Explorer does this for the tray icon) right away.
+/// Repeats of the same timer are kept only once.
+fn defer_app_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    DEFERRED.with_borrow_mut(|queue| {
+        let repeated = msg == WM_TIMER && queue.iter().any(|q| q.0 == msg && q.1 == wparam);
+        if !repeated {
+            queue.push_back((msg, wparam, lparam));
+        }
+    });
+    // A sent message does not end the wait in `GetMessageW`; this does.
+    let _ = post_message(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+}
+
+/// Clears the routing target when the outer loop ends, even by unwinding.
+struct RoutingGuard;
+
+impl Drop for RoutingGuard {
+    fn drop(&mut self) {
+        ROUTED_TARGET.set(std::ptr::null_mut());
+        DEFERRED.with_borrow_mut(VecDeque::clear);
+    }
+}
+
 /// Runs the UI thread's message loop until `WM_QUIT` and returns its exit code.
 pub fn run_message_loop() -> i32 {
     run_message_loop_with(HWND::default(), |_, _, _| {})
 }
 
 /// Runs the UI thread's message loop until `WM_QUIT`, routing posted `WM_APP..`
-/// messages addressed to `dispatch_target` to `on_app_message` outside any
-/// window procedure.
+/// messages and timers addressed to `dispatch_target` to `on_app_message`
+/// outside any window procedure.
+///
+/// `on_app_message` may itself run a nested message loop (a menu or dialog).
+/// App messages arriving meanwhile are kept and handled when it returns.
 pub fn run_message_loop_with(
     dispatch_target: HWND,
     mut on_app_message: impl FnMut(u32, WPARAM, LPARAM),
 ) -> i32 {
+    ROUTED_TARGET.set(dispatch_target.0);
+    let _routing = RoutingGuard;
     let mut message = MSG::default();
     loop {
+        // The window is gone once it was asked to close, so what is still
+        // waiting must not open anything new; `WM_QUIT` is next in the queue.
+        while is_routed_window_alive(dispatch_target) {
+            let Some((msg, wparam, lparam)) = DEFERRED.with_borrow_mut(VecDeque::pop_front) else {
+                break;
+            };
+            on_app_message(msg, wparam, lparam);
+        }
         // SAFETY: `message` is a valid MSG buffer; zero filters retrieve every message.
         let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
         if result.0 == 0 {
@@ -124,7 +181,7 @@ pub fn run_message_loop_with(
         }
         if !dispatch_target.0.is_null()
             && message.hwnd == dispatch_target
-            && ((WM_APP..=0xBFFF).contains(&message.message) || message.message == WM_TIMER)
+            && is_app_message(message.message)
         {
             on_app_message(message.message, message.wParam, message.lParam);
             continue;
@@ -135,6 +192,11 @@ pub fn run_message_loop_with(
             DispatchMessageW(&message);
         }
     }
+}
+
+fn is_routed_window_alive(target: HWND) -> bool {
+    // SAFETY: IsWindow only queries whether the handle still names a window.
+    !target.0.is_null() && unsafe { IsWindow(Some(target)) }.as_bool()
 }
 
 /// Posts a message asynchronously to `hwnd`'s message queue (safe to call from
@@ -190,6 +252,11 @@ unsafe extern "system" fn window_proc(
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
     }
+    // Only a nested loop dispatches these here: the outer loop routes them itself.
+    if is_app_message(msg) && ROUTED_TARGET.get() == hwnd.0 {
+        defer_app_message(hwnd, msg, wparam, lparam);
+        return LRESULT(0);
+    }
     // SAFETY: unhandled messages are forwarded unchanged to the default window procedure.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
@@ -243,6 +310,7 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
     /// The window class is process-wide, so the tests that create the hidden
     /// window must not overlap.
@@ -261,6 +329,98 @@ mod tests {
                 .expect("post WM_CLOSE");
         }
         assert_eq!(run_message_loop(), 0);
+    }
+
+    #[test]
+    fn app_messages_during_a_nested_loop_are_handled_after_it() {
+        let _lock = WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let window = MessageWindow::create().expect("create hidden message window");
+        let hwnd = window.hwnd();
+        let post = |msg, value| post_message(hwnd, msg, WPARAM(value), LPARAM(0)).unwrap();
+        post(WM_APP + 1, 0);
+        let mut seen = Vec::new();
+        let code = run_message_loop_with(hwnd, |msg, wparam, _| {
+            seen.push((msg, wparam.0));
+            if msg == WM_APP + 1 {
+                // A menu or dialog pumping its own messages.
+                post(WM_APP + 2, 7);
+                post(WM_TIMER, 5);
+                post(WM_TIMER, 5);
+                post(WM_APP + 3, 8);
+                pump_pending_messages();
+            }
+            if msg == WM_APP + 3 {
+                post(WM_CLOSE, 0);
+            }
+        });
+        assert_eq!(code, 0);
+        assert_eq!(
+            seen,
+            [
+                (WM_APP + 1, 0),
+                (WM_APP + 2, 7),
+                (WM_TIMER, 5),
+                (WM_APP + 3, 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn tray_style_messages_arrive_whether_posted_or_sent_by_another_thread() {
+        use windows::Win32::UI::WindowsAndMessaging::SendNotifyMessageW;
+        let _lock = WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let window = MessageWindow::create().expect("create hidden message window");
+        let hwnd = window.hwnd();
+        let raw = hwnd.0 as usize;
+        post_message(hwnd, WM_USER + 100, WPARAM(1), LPARAM(0)).unwrap();
+        let sender = std::thread::spawn(move || {
+            let target = HWND(raw as *mut core::ffi::c_void);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // SAFETY: a plain message to a window that lives until this thread is joined.
+            unsafe { SendNotifyMessageW(target, WM_USER + 100, WPARAM(2), LPARAM(0)) }.unwrap();
+            // Ends the loop even if the message above was lost or left waiting.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = post_message(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+        });
+        let started = std::time::Instant::now();
+        let mut seen = Vec::new();
+        run_message_loop_with(hwnd, |msg, wparam, _| {
+            seen.push((msg, wparam.0, started.elapsed().as_millis() < 500));
+        });
+        sender.join().unwrap();
+        assert_eq!(seen, [(WM_USER + 100, 1, true), (WM_USER + 100, 2, true)]);
+    }
+
+    #[test]
+    fn closing_during_a_nested_loop_drops_waiting_messages() {
+        let _lock = WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let window = MessageWindow::create().expect("create hidden message window");
+        let hwnd = window.hwnd();
+        let post = |msg| post_message(hwnd, msg, WPARAM(0), LPARAM(0)).unwrap();
+        post(WM_APP + 1);
+        let mut seen = Vec::new();
+        let code = run_message_loop_with(hwnd, |msg, _, _| {
+            seen.push(msg);
+            post(WM_APP + 2);
+            post(WM_CLOSE);
+            // A nested loop that, like the menus, puts WM_QUIT back when it ends.
+            let mut message = MSG::default();
+            // SAFETY: `message` is a valid MSG buffer on this thread.
+            while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+                // SAFETY: dispatches the message just retrieved on this thread.
+                unsafe { DispatchMessageW(&message) };
+            }
+            // SAFETY: only posts WM_QUIT to this thread's queue.
+            unsafe { PostQuitMessage(0) };
+        });
+        assert_eq!(code, 0);
+        assert_eq!(seen, [WM_APP + 1]);
     }
 
     #[test]
